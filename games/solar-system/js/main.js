@@ -124,32 +124,39 @@ initHUD(document.getElementById('hud'), {
   onTakeOff() {
     if (landing.state === 'landed') { landing.takeOff(); hideInfoCard(); }
   },
+  onThrust(on) { controls.virtual.thrust = on ? 1 : 0; },
+  onBrake(on) { controls.virtual.brake = !!on; },
+  onLandOrTakeOff() { landOrTakeOff(); },
 });
+
+
+// L key / touch LAND button: take off when landed, otherwise glide onto the
+// current target — autopilot target if it's landable, else the nearest
+// surface body — from ANY distance and speed (no restrictions; the approach
+// glides in automatically).
+function landOrTakeOff() {
+  if (landing.state === 'landed') { landing.takeOff(); hideInfoCard(); return; }
+  let best = null;
+  const tgt = autopilot.targetId ? BODY_MAP[autopilot.targetId] : null;
+  if (tgt?.landing === 'surface' && groups.has(tgt.id)) {
+    best = { body: tgt, group: groups.get(tgt.id) };
+  } else {
+    let bestD = Infinity;
+    for (const { body, group } of bodiesList) {
+      if (body.landing !== 'surface') continue;
+      const d = camera.position.distanceTo(group.position);
+      if (d < bestD) { best = { body, group }; bestD = d; }
+    }
+  }
+  if (best) { hideInfoCard(); autopilot.cancel(); abortRingRun(); landing.capture(best.body, best.group); }
+}
 
 // ---------- keys ----------
 addEventListener('keydown', (e) => {
   if (e.code === 'Escape') { autopilot.cancel(); abortRingRun(); }
   // View-mode cycling. NOTE (hud.js owner): add help-overlay line ['V','View mode'] to HELP_KEYS in hud.js.
   if (e.code === 'KeyV') ship.cycleView();
-  if (e.code === 'KeyL') {
-    if (landing.state === 'landed') { landing.takeOff(); hideInfoCard(); return; }
-    // L lands on the current target — autopilot target if it's landable,
-    // else the nearest surface body — from ANY distance and speed (no
-    // restrictions; the approach glides in automatically).
-    let best = null;
-    const tgt = autopilot.targetId ? BODY_MAP[autopilot.targetId] : null;
-    if (tgt?.landing === 'surface' && groups.has(tgt.id)) {
-      best = { body: tgt, group: groups.get(tgt.id) };
-    } else {
-      let bestD = Infinity;
-      for (const { body, group } of bodiesList) {
-        if (body.landing !== 'surface') continue;
-        const d = camera.position.distanceTo(group.position);
-        if (d < bestD) { best = { body, group }; bestD = d; }
-      }
-    }
-    if (best) { hideInfoCard(); autopilot.cancel(); abortRingRun(); landing.capture(best.body, best.group); }
-  }
+  if (e.code === 'KeyL') landOrTakeOff();
 });
 const thrustKeys = new Set();
 addEventListener('keydown', (e) => thrustKeys.add(e.code));
@@ -164,20 +171,33 @@ addEventListener('resize', () => {
 });
 
 
-// reticle picking: while pointer-locked, a click opens the info card for the
-// body under the crosshair (comets included — they have fact cards too)
+// body picking: open the info card for the body under an NDC point (comets
+// included — they have fact cards too). Desktop: while pointer-locked, a
+// click picks the crosshair center (NDC 0,0). Touch: a quick tap picks under
+// the finger (wired via controls.onTap below); tapping empty space is a no-op.
 const _pickRay = new THREE.Raycaster();
-const _center2 = new THREE.Vector2(0, 0);
-renderer.domElement.addEventListener('click', () => {
-  if (!document.pointerLockElement || landing.state === 'approach') return;
-  _pickRay.setFromCamera(_center2, camera);
+const _pickNdc = new THREE.Vector2();
+function pickBodyAt(ndcX, ndcY) {
+  _pickRay.setFromCamera(_pickNdc.set(ndcX, ndcY), camera);
   const hits = _pickRay.intersectObjects([...groups.values(), probes], true);
   for (const h of hits) {
     let o = h.object;
     while (o && !o.userData.body) o = o.parent;
     if (o?.userData.body) { showInfoCard(o.userData.body.id); return; }
   }
+}
+renderer.domElement.addEventListener('click', () => {
+  if (!document.pointerLockElement || landing.state === 'approach') return;
+  pickBodyAt(0, 0);
 });
+
+// tap-to-pick on touch devices (js/controls.js fires onTap for quick taps)
+controls.onTap = (x, y) => {
+  if (landing.state === 'approach') return;
+  const nx = (x / innerWidth) * 2 - 1;
+  const ny = -(y / innerHeight) * 2 + 1;
+  pickBodyAt(nx, ny);
+};
 
 // ---------- post-processing ----------
 const composer = new EffectComposer(renderer);
@@ -277,7 +297,8 @@ function frame() {
   camera.getWorldDirection(_fwdV);
   ship.update(dt, {
     speed: controls.velocity.length(),
-    thrusting: thrustKeys.has('KeyW') || thrustKeys.has('KeyS') || controls.speedMul > 1,
+    thrusting: thrustKeys.has('KeyW') || thrustKeys.has('KeyS') || controls.speedMul > 1
+      || controls.virtual.thrust !== 0,
     landed: landing.state === 'landed',
     cockpit: {
       sunAU,

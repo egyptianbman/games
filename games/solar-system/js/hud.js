@@ -427,8 +427,58 @@ function buildHelp(root) {
   }
   help.appendChild(table);
   help.appendChild(el('div', 'hud-help-hint', 'Press H to close'));
+  // Touch cheat-sheet (CSS shows it only under body.touch; the H-key hint
+  // above is hidden there — touch users close help with the ❓ button).
+  const touch = el('div', 'help-touch');
+  touch.appendChild(el('h3', null, 'Touch controls'));
+  const ul = el('ul');
+  for (const tip of [
+    'Drag anywhere to look around',
+    'Tap a planet or moon for its info card',
+    'Hold ▲ to thrust, ■ to brake',
+    '🧭 opens the destination list — tap a destination to fly there',
+    '🛬 lands on the current target (or takes off)',
+    'Tap ❓ to close this',
+  ]) ul.appendChild(el('li', null, tip));
+  touch.appendChild(ul);
+  help.appendChild(touch);
   root.appendChild(help);
   return help;
+}
+
+// ---------------------------------------------------------------------------
+// Touch controls (coarse-pointer devices: iPad & friends). Only interactions
+// that are core to playing AND keyboard-only get a button here; anything the
+// HUD already exposes as a tappable control (assist pill, takeoff, nav items,
+// card close/more-facts) is deliberately NOT duplicated.
+function buildTouchControls(root) {
+  const cluster = el('div', 'touch-cluster');
+
+  function touchBtn(icon, label, aria, onPress, onRelease) {
+    const b = el('button', 'touch-btn');
+    b.type = 'button';
+    b.setAttribute('aria-label', aria);
+    b.appendChild(el('span', 'tb-icon', icon));
+    b.appendChild(el('span', 'tb-label', label));
+    // hold-to-act: press engages, EVERY release path (up/cancel/leave —
+    // a finger can slide off) disengages, so thrust/brake can never stick
+    const down = (e) => { e.preventDefault(); b.classList.add('held'); onPress(); };
+    const up = () => { b.classList.remove('held'); if (onRelease) onRelease(); };
+    b.addEventListener('pointerdown', down);
+    b.addEventListener('pointerup', up);
+    b.addEventListener('pointercancel', up);
+    b.addEventListener('pointerleave', up);
+    cluster.appendChild(b);
+    return b;
+  }
+
+  touchBtn('🧭', 'Dest', 'Destination list', () => toggleNav());
+  touchBtn('❓', 'Help', 'Help', () => els.help.classList.toggle('show'));
+  touchBtn('🛬', 'Land', 'Land on target / take off', () => handlers.onLandOrTakeOff());
+  touchBtn('■', 'Brake', 'Brake (hold)', () => handlers.onBrake(true), () => handlers.onBrake(false));
+  touchBtn('▲', 'Thrust', 'Thrust (hold)', () => handlers.onThrust(true), () => handlers.onThrust(false));
+  root.appendChild(cluster);
+  return cluster;
 }
 
 function buildInfoCard(root) {
@@ -535,22 +585,28 @@ function updateRingStrip(line, flashLine, rr) {
 // ---------------------------------------------------------------------------
 // Key handling (Tab nav, H help, F info over target, Esc take off when landed)
 
+// Tab nav toggle, shared by the Tab key and the touch 🧭 button. On pointer-
+// lock desktops the list is mouse-driven: free the pointer when it opens
+// (only if it was locked), and hand navigation mode back when it closes.
+// On touch there is no lock, so this is a pure open/close.
+function toggleNav() {
+  const opening = !els.nav.classList.contains('open');
+  if (opening) els.nav.dataset.lockedBefore = document.pointerLockElement ? '1' : '0';
+  els.nav.classList.toggle('open');
+  if (opening) {
+    if (document.pointerLockElement) document.exitPointerLock();
+  } else if (els.nav.dataset.lockedBefore === '1') {
+    document.querySelector('canvas')?.requestPointerLock?.();
+  }
+}
+
 function onKeyDown(e) {
   const tag = document.activeElement && document.activeElement.tagName;
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
   switch (e.key) {
     case 'Tab': {
       e.preventDefault();
-      const opening = !els.nav.classList.contains('open');
-      if (opening) els.nav.dataset.lockedBefore = document.pointerLockElement ? '1' : '0';
-      els.nav.classList.toggle('open');
-      // the destination list is mouse-driven: free the pointer when it opens
-      // (only if it was locked), and hand navigation mode back when it closes
-      if (opening) {
-        if (document.pointerLockElement) document.exitPointerLock();
-      } else if (els.nav.dataset.lockedBefore === '1') {
-        document.querySelector('canvas')?.requestPointerLock?.();
-      }
+      toggleNav();
       break;
     }
     case 'h': case 'H':
@@ -604,6 +660,13 @@ export function initHUD(root, h) {
   };
 
   window.addEventListener('keydown', onKeyDown);
+
+  // Touch devices (coarse pointer): flag <body> so CSS reveals the touch
+  // cluster + help cheat-sheet, and mount the on-screen control cluster.
+  if (matchMedia('(pointer: coarse)').matches) {
+    document.body.classList.add('touch');
+    buildTouchControls(root);
+  }
 
   // Right-click closes the info card (left-click stays reserved for cycling
   // facts / reticle picking); suppress the browser menu while pointer-locked.

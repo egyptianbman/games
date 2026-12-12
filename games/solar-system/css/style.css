@@ -48,6 +48,13 @@ canvas {
   display: block;
   width: 100vw;
   height: 100vh;
+  /* Touch play surface: kill iOS scroll/zoom/long-press/callout gestures so
+     drags and taps reach js/controls.js as pointer events instead of being
+     swallowed by the browser. */
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
 }
 
 @media (max-width: 700px) {
@@ -251,4 +258,93 @@ canvas {
 @keyframes splash-float {
   0%, 100% { transform: translateY(0); }
   50% { transform: translateY(-12px); }
+}
+
+/* --- touch controls (coarse-pointer devices; mounted by js/hud.js) ---------
+   Only built + shown under body.touch (added at boot when the pointer is
+   coarse). Glass panel look matches .readout/.nav-list; buttons are large
+   (≥64px) hold-to-act targets for fingers. */
+
+.touch-cluster {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  display: none;
+  gap: 10px;
+  align-items: flex-end;
+}
+
+body.touch .touch-cluster {
+  display: flex;
+}
+
+.touch-btn {
+  width: 64px;
+  height: 64px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 0;
+  border: 1px solid var(--panel-border);
+  border-radius: 20px;
+  background: var(--panel-bg);
+  box-shadow: var(--panel-glow);
+  backdrop-filter: blur(8px);
+  color: var(--text-bright);
+  font-family: var(--font-stack);
+  opacity: 0.85;
+  pointer-events: auto; /* HUD root is pointer-events:none */
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  cursor: pointer;
+  transition: background 0.12s ease, opacity 0.12s ease;
+}
+
+.touch-btn.held,
+.touch-btn:active {
+  background: rgba(127, 180, 255, 0.28);
+  opacity: 1;
+}
+
+.touch-btn .tb-icon {
+  font-size: 22px;
+  line-height: 1;
+}
+
+.touch-btn .tb-label {
+  font-size: 10px;
+  letter-spacing: 0.5px;
+  text-transform: uppercase;
+  color: var(--text-dim);
+}
+
+/* help overlay: the keyboard table is noise on touch and the touch
+   cheat-sheet is noise with a mouse — show only the matching one. */
+.help-touch {
+  display: none;
+}
+
+body.touch .help-touch {
+  display: block;
+  margin-top: 14px;
+  color: var(--text-dim);
+}
+
+body.touch .help-touch h3 {
+  margin-bottom: 6px;
+  color: var(--text-bright);
+}
+
+body.touch .help-touch li {
+  font-size: 14px;
+  line-height: 1.7;
+  list-style: none;
+}
+
+body.touch .hud-help-hint {
+  display: none;
 }

@@ -1,4 +1,6 @@
-// js/controls.js — pointer-lock mouse-look + WASD/QE thrust with damping.
+// js/controls.js — pointer-lock mouse-look + WASD/QE thrust with damping;
+// on touch devices (coarse pointer) also pointer-drag look, tap-to-pick, and
+// virtual thrust from on-screen buttons. Desktop path is untouched.
 // World-space velocity lives here; autopilot/landing/main read it.
 // Contract: ARCHITECTURE.md §flight slice.
 //
@@ -6,15 +8,21 @@
 //   cancelAutopilot — flag other systems (landing.js) set to request that the
 //                     autopilot stand down; the autopilot polls and clears it.
 //   manualInput     — set true by any manual input while active; autopilot polls it.
+//   onTap           — quick-tap callback (clientX, clientY); main.js wires body picking.
+//   virtual         — { thrust: -1..1, brake: bool } written by the HUD touch buttons.
 
 import * as THREE from 'three';
 
 const LOOK_SPEED = 0.0022;                    // radians per pixel of mouse movement
+const TOUCH_LOOK_SPEED = 0.004;               // radians per pixel of finger drag — tuned by feel: a
+                                              // full-width swipe should turn the camera ~180°
 const MAX_PITCH = Math.PI / 2 - 0.01;         // clamp just short of straight up/down
 const THRUST = 100;                           // game units/s^2 — top speed ≈ THRUST/DAMPING = 100 u/s
 const DAMPING = 1.0;                          // exponential damping per second (gentle, space-sim feel)
 const BRAKE_DAMPING = 5.0;                    // X-key hard damp
 const BOOST = 4;                              // Shift multiplies thrust (and top speed)
+const TAP_MAX_DIST = 10;                      // px — movement under this on release counts as a tap…
+const TAP_MAX_MS = 350;                       // …and the press must be under this long
 
 export function createControls(camera, dom) {
   const keys = Object.create(null);
@@ -43,9 +51,65 @@ export function createControls(camera, dom) {
   }
 
   // ---------- pointer lock ----------
-  dom.addEventListener('click', () => {
-    if (dom.requestPointerLock) dom.requestPointerLock();
+  // Pointer lock is a desktop-only affordance: skip the request on coarse
+  // pointers (iPadOS may expose the function but never locks — a dead gesture).
+  if (!matchMedia('(pointer: coarse)').matches) {
+    dom.addEventListener('click', () => {
+      if (dom.requestPointerLock) dom.requestPointerLock();
+    });
+  }
+
+  // ---------- touch look / tap ----------
+  // Pointer-event mirror of the mouse-look path for touch/pen: only the FIRST
+  // active touch looks (extra fingers are ignored), and a quick press with
+  // almost no movement is a tap → api.onTap (body picking), not steering.
+  // A real drag also sets manualInput so the autopilot stands down, matching
+  // the pointer-locked mousemove behavior above.
+  let touchId = null;      // pointerId of the looking finger, null when free
+  let touchX = 0, touchY = 0;
+  let touchStartX = 0, touchStartY = 0, touchStartT = 0;
+  let touchMoved = false;
+
+  dom.addEventListener('pointerdown', (e) => {
+    // NB: no `enabled` check here — a drag must still register while the
+    // autopilot is active (it disables manual controls) so manualInput can
+    // stand it down, exactly like the autopilot's own locked-mousemove poll.
+    if (e.pointerType === 'mouse' || touchId !== null) return;
+    touchId = e.pointerId;
+    touchX = touchStartX = e.clientX;
+    touchY = touchStartY = e.clientY;
+    touchStartT = performance.now();
+    touchMoved = false;
+    try { dom.setPointerCapture(e.pointerId); } catch { /* element gone mid-gesture */ }
   });
+
+  dom.addEventListener('pointermove', (e) => {
+    if (e.pointerId !== touchId) return;
+    const dx = e.clientX - touchX, dy = e.clientY - touchY;
+    touchX = e.clientX; touchY = e.clientY;
+    if (!touchMoved && Math.hypot(e.clientX - touchStartX, e.clientY - touchStartY) > TAP_MAX_DIST) {
+      touchMoved = true;
+      api.manualInput = true;   // steering by finger = manual input (polled by autopilot)
+    }
+    if (!enabled || !touchMoved) return;   // a tap-in-progress must not steer
+    targetYaw -= dx * TOUCH_LOOK_SPEED;
+    targetPitch -= dy * TOUCH_LOOK_SPEED;
+    targetPitch = Math.max(-MAX_PITCH, Math.min(MAX_PITCH, targetPitch));
+  });
+
+  function endTouch(e) {
+    if (e.pointerId !== touchId) return;
+    touchId = null;
+    try { dom.releasePointerCapture(e.pointerId); } catch { /* capture already gone */ }
+    // tap (vs. look-drag): quick and nearly motionless → body pick, never steering
+    if (!touchMoved
+      && performance.now() - touchStartT < TAP_MAX_MS
+      && Math.hypot(e.clientX - touchStartX, e.clientY - touchStartY) <= TAP_MAX_DIST) {
+      if (api.onTap) api.onTap(e.clientX, e.clientY);
+    }
+  }
+  dom.addEventListener('pointerup', endTouch);
+  dom.addEventListener('pointercancel', endTouch);
 
   document.addEventListener('pointerlockchange', () => {
     if (document.pointerLockElement !== dom) {
@@ -74,6 +138,8 @@ export function createControls(camera, dom) {
   });
   addEventListener('keyup', (e) => { keys[e.code] = false; });
   addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
+  // Virtual thrust from on-screen touch buttons (js/hud.js touch cluster).
+  const virtual = { thrust: 0, brake: false };
 
   const api = {
     velocity,
@@ -82,12 +148,19 @@ export function createControls(camera, dom) {
       enabled = b;
       if (b) needLookSync = true;   // re-derive yaw/pitch from current orientation on re-enable
       for (const k in keys) keys[k] = false;
+      // a held touch button must not survive the mode switch (same as keys)
+      virtual.thrust = 0;
+      virtual.brake = false;
       speedMul = 1;
     },
     // additive: set by landing.js to make the autopilot stand down (polled + cleared by it)
     cancelAutopilot: false,
     // additive: manual-input flag (poll + clear in autopilot)
     manualInput: false,
+    // additive: touch UI hooks — onTap(clientX, clientY) set by main.js for
+    // tap-to-pick; virtual read/written by the HUD touch buttons.
+    onTap: null,
+    virtual,
 
     update(dt) {
       if (!enabled) return;
@@ -101,7 +174,7 @@ export function createControls(camera, dom) {
 
       // modifiers: Shift boost ×4, X brake
       const boost = (keys.ShiftLeft || keys.ShiftRight) ? BOOST : 1;
-      const braking = !!keys.KeyX;
+      const braking = !!keys.KeyX || virtual.brake;
       speedMul = boost;
 
       // camera-local thrust axes
@@ -116,6 +189,9 @@ export function createControls(camera, dom) {
       if (keys.KeyQ) _acc.y -= 1;                 // Q/E vertical (world Y)
       if (keys.KeyE) _acc.y += 1;
       if (_acc.lengthSq() > 0) _acc.normalize();
+      // virtual thrust only when no flight keys are held — keyboard wins;
+      // single axis, so no normalize (keeps fractional values honest)
+      else if (virtual.thrust !== 0) _acc.addScaledVector(_fwd, virtual.thrust);
 
       velocity.addScaledVector(_acc, THRUST * boost * dt);
 
