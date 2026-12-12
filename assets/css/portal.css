@@ -1,0 +1,469 @@
+/* ============================================================
+   Vibes — family game portal
+   Cosmic-dark theme: starfield canvas, nebula glows,
+   glassmorphic cards, neon accents. No external fonts.
+   ============================================================ */
+
+/* ---------- Theme tokens ---------- */
+:root {
+  --bg: #05070f;
+  --bg-2: #0a0f22;
+  --text: #e9edfb;
+  --muted: #98a1bd;
+  --glass: rgba(255, 255, 255, 0.055);
+  --glass-strong: rgba(16, 20, 40, 0.72);
+  --glass-border: rgba(255, 255, 255, 0.12);
+  --accent-1: #8b5cf6;  /* violet   */
+  --accent-2: #22d3ee;  /* cyan     */
+  --accent-3: #ff5ca8;  /* pink     */
+  --radius: 18px;
+  --radius-sm: 10px;
+  --shadow: 0 18px 50px rgba(0, 0, 0, 0.55);
+  --glow: 0 0 0 1px rgba(139, 92, 246, 0.55), 0 0 34px rgba(139, 92, 246, 0.28);
+  --focus-ring: 0 0 0 3px rgba(34, 211, 238, 0.65);
+  --font: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue",
+          Arial, sans-serif;
+  --pill-h: 52px;
+}
+
+/* ---------- Base ---------- */
+*, *::before, *::after { box-sizing: border-box; }
+
+html { scroll-behavior: smooth; }
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  font-family: var(--font);
+  color: var(--text);
+  background:
+    radial-gradient(1200px 800px at 80% -10%, #141a3a 0%, transparent 60%),
+    radial-gradient(1000px 700px at -10% 110%, #1b1035 0%, transparent 55%),
+    linear-gradient(180deg, var(--bg-2) 0%, var(--bg) 100%);
+  background-attachment: fixed;
+  overflow-x: hidden;
+}
+
+/* Body scroll lock while the game overlay is open */
+body.overlay-open { overflow: hidden; }
+
+img { max-width: 100%; }
+
+button {
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  border: 0;
+  background: none;
+}
+
+:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+  border-radius: 6px;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px; height: 1px;
+  margin: -1px; padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.skip-link {
+  position: absolute;
+  top: -48px; left: 12px;
+  z-index: 100;
+  padding: 10px 16px;
+  background: var(--glass-strong);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  text-decoration: none;
+  transition: top 0.2s ease;
+}
+.skip-link:focus-visible { top: 12px; }
+
+/* ---------- Backdrop ---------- */
+#starfield {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 0;
+  pointer-events: none;
+}
+
+/* Nebula-ish colored glows painted with pure CSS */
+.nebula {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(420px 320px at 12% 18%, rgba(139, 92, 246, 0.14), transparent 70%),
+    radial-gradient(520px 380px at 88% 28%, rgba(34, 211, 238, 0.10), transparent 70%),
+    radial-gradient(460px 360px at 70% 85%, rgba(255, 92, 168, 0.09), transparent 70%),
+    radial-gradient(380px 300px at 25% 80%, rgba(59, 130, 246, 0.10), transparent 70%);
+  animation: nebula-drift 40s ease-in-out infinite alternate;
+}
+
+@keyframes nebula-drift {
+  from { transform: translate3d(0, 0, 0) scale(1); }
+  to   { transform: translate3d(-2%, 1.5%, 0) scale(1.05); }
+}
+
+/* ---------- Page shell ---------- */
+.page {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+  width: min(1200px, 100%);
+  margin-inline: auto;
+  padding: clamp(2rem, 6vw, 4.5rem) clamp(1rem, 4vw, 2.5rem) 2rem;
+}
+
+/* ---------- Hero ---------- */
+.hero {
+  text-align: center;
+  margin-bottom: clamp(2rem, 5vw, 3.5rem);
+}
+
+.hero-title {
+  margin: 0;
+  font-size: clamp(3.2rem, 10vw, 6rem);
+  font-weight: 800;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  background: linear-gradient(100deg, var(--accent-1) 0%, var(--accent-2) 45%, var(--accent-3) 90%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  filter: drop-shadow(0 0 24px rgba(139, 92, 246, 0.35));
+}
+
+.hero-tagline {
+  margin: 0.6rem 0 0;
+  font-size: clamp(0.95rem, 2.2vw, 1.15rem);
+  letter-spacing: 0.32em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+/* ---------- Filter chips ---------- */
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  justify-content: center;
+  margin-bottom: clamp(1.5rem, 4vw, 2.5rem);
+}
+
+.chip {
+  padding: 0.5rem 1.15rem;
+  border-radius: 999px;
+  background: var(--glass);
+  border: 1px solid var(--glass-border);
+  color: var(--muted);
+  letter-spacing: 0.04em;
+  transition: color 0.2s ease, border-color 0.2s ease,
+              background 0.2s ease, box-shadow 0.2s ease, transform 0.2s ease;
+}
+.chip:hover {
+  color: var(--text);
+  border-color: rgba(255, 255, 255, 0.28);
+  transform: translateY(-1px);
+}
+.chip[aria-pressed="true"] {
+  color: #fff;
+  background: linear-gradient(120deg, rgba(139, 92, 246, 0.35), rgba(34, 211, 238, 0.25));
+  border-color: rgba(139, 92, 246, 0.65);
+  box-shadow: 0 0 18px rgba(139, 92, 246, 0.3);
+}
+
+/* ---------- Game grid ---------- */
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: clamp(1.2rem, 3vw, 2rem);
+}
+
+.card {
+  display: flex;
+  flex-direction: column;
+  background: var(--glass);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius);
+  overflow: hidden;
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  transition: transform 0.25s ease, box-shadow 0.25s ease, border-color 0.25s ease;
+}
+.card:hover,
+.card:focus-within {
+  transform: translateY(-4px);
+  border-color: rgba(139, 92, 246, 0.55);
+  box-shadow: var(--shadow), var(--glow);
+}
+
+/* Cover: 16:9 with slow Ken-Burns-ish zoom on hover */
+.card-cover {
+  position: relative;
+  display: block;
+  width: 100%;
+  padding: 0;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  background: var(--bg-2);
+}
+.card-cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  transform: scale(1.001);
+  transition: transform 1.2s cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+.card:hover .card-cover img,
+.card-cover:focus-visible img {
+  transform: scale(1.08);
+}
+
+/* Gradient fallback when a cover screenshot is missing */
+.cover-fallback {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  text-align: center;
+  padding: 1rem;
+}
+.cover-fallback .cover-emoji {
+  font-size: clamp(2.6rem, 6vw, 3.6rem);
+  filter: drop-shadow(0 4px 14px rgba(0, 0, 0, 0.45));
+}
+.cover-fallback .cover-name {
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: rgba(255, 255, 255, 0.92);
+  text-shadow: 0 2px 10px rgba(0, 0, 0, 0.5);
+}
+
+/* Subtle sheen over the cover to sell the "arcade" look */
+.card-cover::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(180deg, transparent 55%, rgba(5, 7, 15, 0.55) 100%);
+  pointer-events: none;
+}
+
+.card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  padding: 1.1rem 1.2rem 1.3rem;
+  flex: 1;
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+}
+
+.card-title {
+  margin: 0;
+  font-size: 1.2rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+/* Creator badge: hue supplied per creator via --creator-hue */
+.badge {
+  flex-shrink: 0;
+  padding: 0.22rem 0.7rem;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: hsl(var(--creator-hue, 260) 85% 78%);
+  background: hsl(var(--creator-hue, 260) 70% 55% / 0.16);
+  border: 1px solid hsl(var(--creator-hue, 260) 70% 60% / 0.4);
+}
+
+.tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.tag {
+  padding: 0.15rem 0.6rem;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--muted);
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+.card-desc {
+  margin: 0;
+  font-size: 0.92rem;
+  line-height: 1.55;
+  color: var(--muted);
+  flex: 1;
+}
+
+.play-btn {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.6rem 1.5rem;
+  border-radius: 999px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: #fff;
+  background: linear-gradient(120deg, var(--accent-1), #5b8cff 55%, var(--accent-2));
+  box-shadow: 0 6px 20px rgba(91, 140, 255, 0.35);
+  transition: transform 0.15s ease, box-shadow 0.2s ease, filter 0.2s ease;
+}
+.play-btn:hover {
+  transform: translateY(-1px) scale(1.03);
+  box-shadow: 0 8px 28px rgba(139, 92, 246, 0.5);
+  filter: brightness(1.08);
+}
+.play-btn:active { transform: translateY(0) scale(0.99); }
+
+.status {
+  text-align: center;
+  color: var(--muted);
+  padding: 2rem 0;
+}
+.status:empty { padding: 0; }
+
+/* ---------- Footer ---------- */
+.footer {
+  margin-top: auto;
+  padding-top: 3rem;
+  text-align: center;
+  color: var(--muted);
+  font-size: 0.85rem;
+  letter-spacing: 0.05em;
+}
+.heart { color: var(--accent-3); }
+
+/* ---------- Game overlay ---------- */
+.overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  background: #000;
+}
+.overlay[hidden] { display: none; }
+.overlay:focus { outline: none; }
+
+.overlay-stage {
+  position: absolute;
+  inset: 0;
+}
+.overlay-stage iframe {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  margin: 0;
+  background: #000;
+}
+
+/* ---------- Floating switcher pill ---------- */
+.pill {
+  position: fixed;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.45rem 0.55rem;
+  border-radius: 999px;
+  background: var(--glass-strong);
+  border: 1px solid var(--glass-border);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  box-shadow: 0 10px 34px rgba(0, 0, 0, 0.6);
+  transition: opacity 0.45s ease;
+}
+
+/* Auto-hide: near-invisible after inactivity; hover/tap brings it back */
+.pill.is-dim { opacity: 0.06; }
+.pill.is-dim:hover,
+.pill.is-dim:focus-within { opacity: 1; }
+
+.pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.5rem 1rem;
+  border-radius: 999px;
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid transparent;
+  white-space: nowrap;
+  transition: background 0.2s ease, border-color 0.2s ease;
+}
+.pill-btn:hover {
+  background: rgba(255, 255, 255, 0.14);
+  border-color: var(--glass-border);
+}
+
+.pill-picker select {
+  font: inherit;
+  font-size: 0.9rem;
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid transparent;
+  border-radius: 999px;
+  padding: 0.5rem 0.9rem;
+  max-width: 42vw;
+  cursor: pointer;
+}
+.pill-picker select:hover { border-color: var(--glass-border); }
+/* Options render with the OS theme; keep them legible on dark UIs */
+.pill-picker option { background: #12162b; color: var(--text); }
+
+@media (max-width: 480px) {
+  .pill { gap: 0.25rem; padding: 0.35rem 0.4rem; }
+  .pill-btn { padding: 0.5rem 0.7rem; font-size: 0.82rem; }
+  .pill-picker select { max-width: 34vw; padding: 0.5rem 0.6rem; }
+}
+
+/* ---------- Reduced motion ---------- */
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  .nebula { animation: none; }
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+  .card:hover .card-cover img { transform: none; }
+}

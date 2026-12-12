@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Vibes — Games made by our family</title>
+  <meta name="description" content="A cozy family arcade of games made by our family. No ads, no trackers — just play.">
+  <meta name="color-scheme" content="dark">
+  <link rel="stylesheet" href="./assets/css/portal.css">
+  <script src="./assets/js/portal.js" defer></script>
+</head>
+<body>
+  <!-- Backdrop: starfield canvas + CSS nebula glows (decorative) -->
+  <canvas id="starfield" aria-hidden="true"></canvas>
+  <div class="nebula" aria-hidden="true"></div>
+
+  <a class="skip-link" href="#game-grid">Skip to games</a>
+
+  <div class="page">
+    <header class="hero">
+      <h1 class="hero-title">Vibes</h1>
+      <p class="hero-tagline">Games made by our family</p>
+    </header>
+
+    <main class="main">
+      <nav class="chips" id="filter-chips" aria-label="Filter games by maker"></nav>
+
+      <section aria-label="Games">
+        <div class="grid" id="game-grid"></div>
+        <p class="status" id="status" role="status" aria-live="polite"></p>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <p>Vibes · a family arcade · made with <span class="heart" aria-label="love">♥</span> at home</p>
+    </footer>
+  </div>
+
+  <!-- Full-viewport game overlay (hidden until a game is opened).
+       The switcher pill lives inside it so fullscreen on the overlay
+       also carries the pill, and "focus into overlay" covers both. -->
+  <div class="overlay" id="overlay" role="dialog" aria-modal="true"
+       aria-label="Game player" tabindex="-1" hidden>
+    <div class="overlay-stage" id="overlay-stage"></div>
+
+    <div class="pill" id="pill" role="toolbar" aria-label="Player controls">
+      <button class="pill-btn" id="pill-portal" type="button">
+        <span aria-hidden="true">◀</span> Portal
+      </button>
+      <label class="pill-picker">
+        <span class="visually-hidden">Switch game</span>
+        <select id="pill-select"></select>
+      </label>
+      <button class="pill-btn" id="pill-fullscreen" type="button">
+        <span aria-hidden="true">⛶</span> <span id="pill-fullscreen-label">Full screen</span>
+      </button>
+    </div>
+  </div>
+</body>
+</html>

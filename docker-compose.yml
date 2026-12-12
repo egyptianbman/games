@@ -1,0 +1,12 @@
+services:
+  vibes:
+    build: .
+    ports:
+      - "8080:80"
+    restart: unless-stopped
+    # Dev convenience: serve the working tree live; the image's COPYed
+    # files are what production uses. Read-only so the container can't
+    # touch the host tree.
+    volumes:
+      - ./:/usr/share/nginx/html:ro
+    # healthcheck inherits the image's HEALTHCHECK

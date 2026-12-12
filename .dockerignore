@@ -1,0 +1,11 @@
+# Keep the build context to site files only.
+# NOTE: nginx.conf is a COPY source in the Dockerfile — do NOT ignore it.
+.git
+.github
+docs
+docker-compose.yml
+Dockerfile
+.gitignore
+.DS_Store
+*.log
+README*
