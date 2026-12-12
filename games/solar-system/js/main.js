@@ -1,0 +1,321 @@
+// js/main.js — integration owner: bootstrap, game loop, state wiring.
+// Owns: renderer/composer setup, orbit→scene sync, spin, key routing, HUD wiring.
+// All module contracts live in ARCHITECTURE.md.
+
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+import { BODIES, BODY_MAP } from './data/bodies.js';
+import { SIM, bodyPosition } from './orbits.js';
+import { createAllBodies } from './celestial.js';
+import { createStarfield, setupLighting } from './environment.js';
+import { createControls } from './controls.js';
+import { createAutopilot } from './autopilot.js';
+import { createLanding } from './landing.js';
+import { createRingRunner } from './rings.js';
+import { initHUD, updateHUD, showInfoCard, hideInfoCard, showRingRunResult, hideRingRunResult } from './hud.js';
+import { createShip } from './ship.js';
+import { buildProbes, updateProbes, probePosition, PROBE_MAP } from './probes.js';
+
+
+
+// ---------- renderer / scene / camera ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.0;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.05, 30000);
+camera.position.set(0, 40, 260);
+camera.lookAt(0, 0, 0);
+scene.add(camera); // required so camera children (ship rig) render
+
+setupLighting(scene); // single PointLight at the Sun + faint ambient
+scene.add(createStarfield());
+
+// ---------- bodies ----------
+const { groups, extras } = createAllBodies(BODIES, BODY_MAP);
+if (extras.orbitLines) scene.add(extras.orbitLines);
+for (const group of groups.values()) scene.add(group);
+
+// Groups sit at scene root, so group.position IS the world position.
+const getPositionFn = (ref) => {
+  const g = groups.get(typeof ref === 'string' ? ref : ref && ref.id);
+  return g ? g.position : null;
+};
+const bodiesList = BODIES.map((body) => ({ body, group: groups.get(body.id) }));
+
+// ---------- deep-space probes ----------
+// Real probes (Voyagers, Pioneers, New Horizons, JWST) on approximate linear
+// interstellar tracks — js/probes.js. Positioned each frame; JWST follows Earth.
+const probes = buildProbes();
+scene.add(probes);
+const getProbePos = (ref) => probePosition(
+  typeof ref === 'string' ? PROBE_MAP[ref] : ref, SIM.time, groups.get('earth').position);
+
+// ---------- flight systems ----------
+const controls = createControls(camera, renderer.domElement);
+const autopilot = createAutopilot(camera, controls);
+const landing = createLanding(camera, controls, scene);
+const ship = createShip(camera);
+
+// ---------- ring-run flight assist ----------
+// while the HUD pill reads RING RUN spawns a tunnel of rings from the camera's
+// current world position to the destination; the path curves gently (wander +
+// gravity-well deflections around nearby bodies, never through them) and the
+// player pilots through the rings.
+let assistMode = 'AUTOPILOT'; // 'AUTOPILOT' | 'RINGRUN'
+let ringTargetId = null;
+const ringRunner = createRingRunner(camera, scene, {
+  onFinish(result) { showRingRunResult(result); },
+});
+function abortRingRun() {
+  if (ringRunner.active) ringRunner.abort();
+  ringTargetId = null;
+}
+function startRingRun(targetId, destPos) {
+  abortRingRun();
+  const from = new THREE.Vector3();
+  camera.getWorldPosition(from);
+  // gravity wells for the course path (rings.js bends around them, clearance-checked)
+  const obstacles = bodiesList.map(({ body, group }) => ({
+    position: group.position.clone(),
+    radius: Math.max(body.displayRadius, 0.5),
+  }));
+  ringRunner.start(from, destPos, obstacles);
+  ringTargetId = targetId;
+}
+
+// ---------- HUD ----------
+initHUD(document.getElementById('hud'), {
+  onSelectBody(id) {
+    const body = BODY_MAP[id];
+    if (!body || !groups.has(id)) return;
+    hideInfoCard();
+    // autopilot math is world-space: never run it with the camera parented
+    // to a body group (landed/approach) — detach first (user repro #6)
+    if (landing.state === 'landed') landing.takeOff();
+    else if (landing.state === 'approach') landing.abortApproach();
+    if (assistMode === 'RINGRUN') startRingRun(id, getPositionFn(id));
+    else autopilot.goTo(body, getPositionFn);
+  },
+  onSelectProbe(id) {
+    const probe = PROBE_MAP[id];
+    if (!probe) return;
+    hideInfoCard();
+    if (landing.state === 'landed') landing.takeOff();
+    else if (landing.state === 'approach') landing.abortApproach();
+    if (assistMode === 'RINGRUN') startRingRun(id, getProbePos(id));
+    else autopilot.goTo(probe, getProbePos);
+  },
+  onAssistToggle() {
+    assistMode = assistMode === 'AUTOPILOT' ? 'RINGRUN' : 'AUTOPILOT';
+    abortRingRun();
+    hideRingRunResult();
+  },
+  onTimeScale(v) { SIM.setTimeScale(v); },
+  onTakeOff() {
+    if (landing.state === 'landed') { landing.takeOff(); hideInfoCard(); }
+  },
+});
+
+// ---------- keys ----------
+addEventListener('keydown', (e) => {
+  if (e.code === 'Escape') { autopilot.cancel(); abortRingRun(); }
+  // View-mode cycling. NOTE (hud.js owner): add help-overlay line ['V','View mode'] to HELP_KEYS in hud.js.
+  if (e.code === 'KeyV') ship.cycleView();
+  if (e.code === 'KeyL') {
+    if (landing.state === 'landed') { landing.takeOff(); hideInfoCard(); return; }
+    // L lands on the current target — autopilot target if it's landable,
+    // else the nearest surface body — from ANY distance and speed (no
+    // restrictions; the approach glides in automatically).
+    let best = null;
+    const tgt = autopilot.targetId ? BODY_MAP[autopilot.targetId] : null;
+    if (tgt?.landing === 'surface' && groups.has(tgt.id)) {
+      best = { body: tgt, group: groups.get(tgt.id) };
+    } else {
+      let bestD = Infinity;
+      for (const { body, group } of bodiesList) {
+        if (body.landing !== 'surface') continue;
+        const d = camera.position.distanceTo(group.position);
+        if (d < bestD) { best = { body, group }; bestD = d; }
+      }
+    }
+    if (best) { hideInfoCard(); autopilot.cancel(); abortRingRun(); landing.capture(best.body, best.group); }
+  }
+});
+const thrustKeys = new Set();
+addEventListener('keydown', (e) => thrustKeys.add(e.code));
+addEventListener('keyup', (e) => thrustKeys.delete(e.code));
+
+// ---------- resize ----------
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+  composer.setSize(innerWidth, innerHeight);
+});
+
+
+// reticle picking: while pointer-locked, a click opens the info card for the
+// body under the crosshair (comets included — they have fact cards too)
+const _pickRay = new THREE.Raycaster();
+const _center2 = new THREE.Vector2(0, 0);
+renderer.domElement.addEventListener('click', () => {
+  if (!document.pointerLockElement || landing.state === 'approach') return;
+  _pickRay.setFromCamera(_center2, camera);
+  const hits = _pickRay.intersectObjects([...groups.values(), probes], true);
+  for (const h of hits) {
+    let o = h.object;
+    while (o && !o.userData.body) o = o.parent;
+    if (o?.userData.body) { showInfoCard(o.userData.body.id); return; }
+  }
+});
+
+// ---------- post-processing ----------
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+composer.addPass(new UnrealBloomPass(
+  new THREE.Vector2(innerWidth, innerHeight),
+  0.6,  // strength
+  0.4,  // radius
+  0.85, // threshold — only the Sun/glows bloom
+));
+composer.addPass(new OutputPass()); // must be last
+
+// ---------- loop ----------
+const clock = new THREE.Clock();
+const SUN_POS = new THREE.Vector3(0, 0, 0);
+const _camWorld = new THREE.Vector3();
+const _fwdV = new THREE.Vector3();
+const _vBod = new THREE.Vector3(), _vCol = new THREE.Vector3();
+let lastState = 'flight';
+let nearestId = null;
+let firstFrame = true;
+
+function frame() {
+  requestAnimationFrame(frame);
+  const dt = Math.min(clock.getDelta(), 0.1);
+  const tDays = SIM.advance(dt);
+  const dDays = dt * SIM.timeScale;
+
+  // orbit positions + axial spin (BODIES order guarantees parents before children)
+  for (const { body, group } of bodiesList) {
+    group.position.copy(bodyPosition(body, tDays, getPositionFn));
+    // axial tilt + spin live in celestial.js (userData.rotate), around the tilted axis
+    group.userData.rotate?.(dDays, SIM.timeScale);
+  }
+
+  // probes ride their approximate tracks (Earth first: JWST follows it)
+  updateProbes(tDays, groups.get('earth').position);
+  if (extras.orbitLines && extras.orbitLines.userData.sync) extras.orbitLines.userData.sync();
+
+  // comet tails point away from the Sun; belt drifts
+  if (extras.tails) {
+    for (const [id, tail] of extras.tails) {
+      const g = groups.get(id);
+      if (tail.userData && typeof tail.userData.aimAtSun === 'function') tail.userData.aimAtSun(SUN_POS);
+      else if (typeof tail.update === 'function') tail.update(g.position);
+    }
+  }
+  if (extras.belt) extras.belt.rotation.y += (2 * Math.PI / 1600) * dDays;
+  // Earth cloud shell (celestial.js exposes userData.updateClouds when present)
+  for (const g of groups.values()) g.userData.updateClouds?.(dt);
+
+  // flight
+  controls.update(dt);
+  if (autopilot.active) autopilot.update(dt);
+  landing.update(dt, bodiesList);
+  if (ringRunner.active) {
+    camera.getWorldPosition(_camWorld);
+    ringRunner.update(dt, _camWorld);
+  }
+
+  // solid-body collision (flight only): the camera can't fly through planets,
+  // moons, or the Sun. Flyby bodies (comets/asteroids) pass; the autopilot's
+  // own target is exempt so its station-keeping isn't fought.
+  if (landing.state === 'flight') {
+    camera.getWorldPosition(_camWorld);
+    for (const { body, group } of bodiesList) {
+      if (body.landing === 'flyby') continue;
+      if (autopilot.active && autopilot.targetId === body.id) continue;
+      group.getWorldPosition(_vBod);
+      _vCol.subVectors(_camWorld, _vBod);
+      const d = _vCol.length();
+      const minD = Math.max(body.displayRadius, 0.3) + 1.5;
+      if (d < minD && d > 1e-6) {
+        _vCol.divideScalar(d);                             // outward normal
+        camera.position.addScaledVector(_vCol, minD - d); // push out
+        const vn = controls.velocity.dot(_vCol);
+        if (vn < 0) controls.velocity.addScaledVector(_vCol, -vn); // slide along, don't bounce
+      }
+    }
+  }
+
+  // nearest body → HUD reticle (camera may be parented to a body group → use world pos)
+  camera.getWorldPosition(_camWorld);
+  let bestD = Infinity;
+  for (const { body, group } of bodiesList) {
+    const d = _camWorld.distanceTo(group.position);
+    if (d < bestD) { bestD = d; nearestId = body.id; }
+    const marker = extras.markers?.get(body.id);
+    if (marker) marker.visible = d > body.displayRadius * 30 && landing.state !== 'landed';
+  }
+
+  // ship visuals (hidden when landed — camera is anchored to the surface).
+  // cockpit: live telemetry for the instrument screens (ship.js renders them).
+  ship.rig.visible = landing.state !== 'landed';
+  const camDistU = _camWorld.length();                    // sun sits at the origin
+  const sunAU = Math.max(0, (camDistU - 100) / 80);       // inverse of helioUnits(au)
+  camera.getWorldDirection(_fwdV);
+  ship.update(dt, {
+    speed: controls.velocity.length(),
+    thrusting: thrustKeys.has('KeyW') || thrustKeys.has('KeyS') || controls.speedMul > 1,
+    landed: landing.state === 'landed',
+    cockpit: {
+      sunAU,
+      sunLight: 1 / Math.max(sunAU * sunAU, 1e-6),        // vs Earth-insolation = 1
+      nearestId,
+      nearestDist: bestD === Infinity ? null : bestD,     // game units to nearest body
+      headingDeg: (Math.atan2(_fwdV.x, -_fwdV.z) * 180 / Math.PI + 360) % 360,
+      bodies: bodiesList,                                 // [{ body, group }] live positions
+      camWorld: _camWorld,
+    },
+  });
+
+  // state transitions → info card
+  if (landing.state !== lastState) {
+    if (landing.state === 'landed') showInfoCard(landing.landedBody.id);
+    else if (lastState === 'landed') hideInfoCard();
+    lastState = landing.state;
+  }
+
+  const mode = landing.state === 'landed' ? 'LANDED'
+    : landing.state === 'approach' ? 'APPROACH'
+    : autopilot.active ? 'AUTOPILOT' : 'FLIGHT';
+
+  updateHUD({
+    speed: controls.velocity.length(),
+    targetId: autopilot.targetId ?? ringTargetId ?? nearestId,
+    mode,
+    timeScale: SIM.timeScale,
+    position: camera.position,
+    assist: assistMode,
+    ringRun: ringRunner.active ? ringRunner.hud() : null,
+  });
+
+  composer.render();
+
+  if (firstFrame) {
+    firstFrame = false;
+    document.getElementById('splash')?.remove();
+  }
+}
+frame();

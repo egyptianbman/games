@@ -1,0 +1,22 @@
+{
+  "games": [
+    {
+      "slug": "tunnel",
+      "title": "Ring Runner",
+      "creator": "Baba",
+      "description": "Blast through a neon tunnel of rings. Thread each one dead-center to build combos, keep your shields alive, and chase your best run.",
+      "tags": ["arcade", "3d", "reflex"],
+      "cover": "assets/img/covers/tunnel.jpg",
+      "url": "games/tunnel/index.html"
+    },
+    {
+      "slug": "solar-system",
+      "title": "Solar Voyager",
+      "creator": "Amira",
+      "description": "Fly free through the solar system. Orbit planets, land on moons and asteroids, and discover the science behind every world you visit.",
+      "tags": ["exploration", "3d", "space", "learning"],
+      "cover": "assets/img/covers/solar-system.jpg",
+      "url": "games/solar-system/index.html"
+    }
+  ]
+}

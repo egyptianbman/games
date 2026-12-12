@@ -1,0 +1,675 @@
+// js/hud.js — pure DOM/CSS heads-up display overlay. No three.js.
+// Builds all UI inside the root element passed by main.js (#hud).
+// Own CSS is injected as a <style> block at init (self-sufficient slice); shared
+// classes come from css/style.css: .crosshair, .readout(.readout-target),
+// .nav-list(.open)(.nav-emoji)(.selected), .info-card(.show)(.fact-emoji)(.did-you-know).
+
+import { BODIES, BODY_MAP } from './data/bodies.js';
+import { PROBE_INFO, PROBE_MAP } from './probes.js';
+
+let handlers = null;
+let els = null; // cached DOM nodes
+let latest = { speed: 0, targetId: null, mode: 'FLIGHT', timeScale: 1, position: null };
+
+// ---------------------------------------------------------------------------
+// Body presentation data (emoji per id, kid-friendly type labels, grouping)
+
+const EMOJI = {
+  sun: '☀️', mercury: '⚫', venus: '🌕', earth: '🌍', mars: '🔴',
+  jupiter: '🟠', saturn: '🪐', uranus: '🧊', neptune: '🔵',
+  pluto: '❄️', ceres: '⚪',
+  moon: '🌙', phobos: '🥔', deimos: '🥔', io: '🌋', europa: '🧊',
+  ganymede: '🌑', callisto: '⚫', titan: '🟤', enceladus: '❄️', triton: '🔵',
+  rhea: '⚪', mimas: '⚪', umbriel: '⚫',
+  'comet-halley': '☄️', 'comet-67p': '☄️', 'comet-hale-bopp': '☄️',
+  'voyager-1': '📡', 'voyager-2': '📡', 'pioneer-10': '📡',
+  'pioneer-11': '📡', 'new-horizons': '🛰️', jwst: '🔭',
+};
+
+const TYPE_EMOJI = {
+  star: '⭐', planet: '🪐', moon: '🌙', dwarf: '❄️', comet: '☄️', asteroid: '🪨', probe: '🛰️',
+};
+
+const TYPE_LABEL = {
+  star: 'Star', planet: 'Planet', moon: 'Moon', dwarf: 'Dwarf planet',
+  comet: 'Comet', asteroid: 'Asteroid', probe: 'Deep-space probe',
+};
+
+const MODE_LABEL = {
+  FLIGHT: 'Flight', AUTOPILOT: 'Autopilot', APPROACH: 'Approach', LANDED: 'Landed',
+};
+
+const GROUPS = [
+  { label: 'Sun', match: b => b.type === 'star' },
+  { label: 'Planets', match: b => b.type === 'planet' },
+  { label: 'Dwarf planets', match: b => b.type === 'dwarf' },
+  { label: 'Moons', match: b => b.type === 'moon' },
+  { label: 'Comets', match: b => b.type === 'comet' },
+];
+
+const STAT_ROWS = [
+  ['Diameter', 'diameterKm'],
+  ['Mass', 'massEarths'],
+  ['Day', 'dayLength'],
+  ['Year', 'yearLength'],
+  ['Temperature', 'tempC'],
+  ['Moons', 'moonCount'],
+  ['Distance', 'distanceAU'],
+  ['Launched', 'launched'],
+  ['Status', 'status'],
+  ['Speed', 'speedAUyr'],
+  ['Made of', 'composition'],
+];
+
+const HELP_KEYS = [
+  ['W A S D', 'Fly'],
+  ['Q / E', 'Up / down'],
+  ['Mouse', 'Look around'],
+  ['V', 'View mode'],
+  ['Shift', 'Boost'],
+  ['X', 'Brake'],
+  ['Tab', 'Destination list'],
+  ['F', 'Info card'],
+  ['L', 'Land / take off'],
+  ['R', 'Assist mode: autopilot / ring run'],
+  ['Esc', 'Cancel / take off'],
+  ['H', 'This help'],
+];
+
+const emojiFor = b => EMOJI[b.id] || TYPE_EMOJI[b.type] || '🪐';
+
+// ---------------------------------------------------------------------------
+// Style injection (HUD-specific bits not already covered by css/style.css)
+
+const HUD_CSS = `
+.hud-timescale {
+  position: fixed; top: 20px; right: 20px;
+  padding: 12px 16px;
+  background: var(--panel-bg, rgba(10,14,28,.72));
+  border: 1px solid var(--panel-border, rgba(140,170,255,.22));
+  border-radius: var(--radius, 16px);
+  box-shadow: var(--panel-glow, 0 0 24px rgba(90,130,255,.18));
+  backdrop-filter: blur(8px);
+  font-size: 14px; color: var(--text-dim, #9aa7c7);
+  user-select: none;
+}
+.hud-timescale label { display: block; margin-bottom: 6px; }
+.hud-timescale strong { color: var(--text-bright, #eef2ff); }
+.hud-timescale input[type=range] { width: 180px; accent-color: var(--accent, #7fb4ff); }
+
+.hud-help {
+  position: fixed; top: 50%; left: 50%;
+  transform: translate(-50%, -50%) scale(.96);
+  padding: 22px 28px;
+  background: var(--panel-bg, rgba(10,14,28,.72));
+  border: 1px solid var(--panel-border, rgba(140,170,255,.22));
+  border-radius: var(--radius, 16px);
+  box-shadow: var(--panel-glow, 0 0 24px rgba(90,130,255,.18));
+  backdrop-filter: blur(10px);
+  opacity: 0; pointer-events: none;
+  transition: opacity .2s ease, transform .2s ease;
+  user-select: none;
+}
+.hud-help.show { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+.hud-help h2 { font-size: 22px; margin-bottom: 12px; }
+.hud-help table { border-collapse: collapse; }
+.hud-help td { padding: 5px 14px 5px 0; font-size: 16px; color: var(--text-dim, #9aa7c7); }
+.hud-help td.k {
+  color: var(--text-bright, #eef2ff); font-weight: 600; white-space: nowrap;
+}
+.hud-help .hud-help-hint { margin-top: 10px; font-size: 13px; color: var(--text-dim, #9aa7c7); }
+
+.takeoff-btn {
+  display: none;
+  margin-top: 8px;
+  padding: 8px 14px;
+  font: inherit; font-size: 15px;
+  color: var(--text-bright, #eef2ff);
+  background: rgba(127, 180, 255, 0.18);
+  border: 1px solid var(--panel-border, rgba(140,170,255,.22));
+  border-radius: 10px;
+  cursor: pointer;
+}
+.takeoff-btn.show { display: inline-block; }
+.takeoff-btn:hover { background: rgba(127, 180, 255, 0.3); }
+
+.nav-group-label {
+  margin: 10px 4px 4px;
+  font-size: 12px; letter-spacing: 1.5px; text-transform: uppercase;
+  color: var(--accent, #7fb4ff);
+  cursor: default;
+}
+.nav-group-label:first-child { margin-top: 0; }
+.nav-list li.nav-moon { padding-left: 26px; font-size: 15px; }
+.nav-list li .nav-parent { color: var(--text-dim); font-size: 13px; }
+
+.info-card .card-head { display: flex; align-items: center; gap: 12px; }
+.info-card .card-emoji { font-size: 44px; line-height: 1; }
+.info-card .card-type { font-size: 15px; color: var(--text-dim, #9aa7c7); }
+.info-card .close-btn {
+  position: absolute; top: 10px; right: 12px;
+  padding: 4px 10px;
+  font: inherit; font-size: 16px;
+  color: var(--text-dim, #9aa7c7);
+  background: none; border: none; cursor: pointer;
+}
+.info-card .close-btn:hover { color: var(--text-bright, #eef2ff); }
+.info-card h3 {
+  margin: 12px 0 6px;
+  font-size: 16px; letter-spacing: 1px;
+  color: var(--accent, #7fb4ff);
+}
+.info-card .stats-grid {
+  display: grid; grid-template-columns: 1fr 1fr;
+  gap: 4px 16px; font-size: 15px;
+}
+.info-card .stats-grid .stat-label { color: var(--text-dim, #9aa7c7); }
+.info-card .stats-grid .stat-wide { grid-column: 1 / -1; }
+.info-card .did-you-know {
+  margin-top: 10px; padding: 8px 12px;
+  border-left: 3px solid var(--accent-warm, #ffd27f);
+  border-radius: 6px;
+  background: rgba(255, 210, 127, 0.08);
+}
+
+/* Info-card facts: random subset + reshuffle */
+.info-card .more-facts-btn {
+  margin-top: 8px;
+  padding: 6px 12px;
+  font: inherit; font-size: 14px;
+  color: var(--text-bright, #eef2ff);
+  background: rgba(127, 180, 255, 0.14);
+  border: 1px solid var(--panel-border, rgba(140,170,255,.22));
+  border-radius: 10px;
+  cursor: pointer;
+}
+.info-card .more-facts-btn:hover { background: rgba(127, 180, 255, 0.28); }
+.facts-list.fact-swap { animation: fact-swap .35s ease; }
+@keyframes fact-swap {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
+
+/* --- flight-assist pill (autopilot / ring-run toggle) --- */
+.assist-pill {
+  display: block; width: 100%;
+  margin-top: 10px;
+  padding: 6px 10px;
+  font: inherit; font-size: 11px; font-weight: 700; letter-spacing: 2px;
+  color: var(--accent, #7fb4ff);
+  background: rgba(127, 180, 255, 0.12);
+  border: 1px solid var(--panel-border, rgba(140,170,255,.22));
+  border-radius: 999px;
+  cursor: pointer;
+  transition: color .2s, background .2s, border-color .2s;
+}
+.assist-pill:hover { background: rgba(127, 180, 255, 0.24); }
+.assist-pill.rings {
+  color: #6ffbe3;
+  background: rgba(111, 251, 227, 0.12);
+  border-color: rgba(111, 251, 227, 0.4);
+}
+.assist-pill.rings:hover { background: rgba(111, 251, 227, 0.24); }
+
+/* --- ring-run strip (ring counter / score / streak, top-center) --- */
+.hud-ringrun {
+  position: fixed; top: 18px; left: 50%;
+  transform: translateX(-50%);
+  padding: 8px 20px;
+  background: var(--panel-bg, rgba(10,14,28,.72));
+  border: 1px solid var(--panel-border, rgba(140,170,255,.22));
+  border-radius: 999px;
+  box-shadow: var(--panel-glow, 0 0 24px rgba(90,130,255,.18));
+  backdrop-filter: blur(8px);
+  font-size: 14px; color: var(--text-dim, #9aa7c7);
+  text-align: center;
+  user-select: none;
+  display: none;
+}
+.hud-ringrun.show { display: block; }
+.hud-ringrun strong { color: var(--text-bright, #eef2ff); }
+.hud-ringrun .rr-flash {
+  display: block; min-height: 16px;
+  font-size: 13px; font-weight: 700; letter-spacing: 2px;
+  color: #6ffbe3;
+}
+.hud-ringrun .rr-flash.warn { color: var(--accent-warm, #ffd27f); }
+
+/* --- ring-run result card (score card, centered) --- */
+.ring-card {
+  position: fixed; top: 50%; left: 50%;
+  transform: translate(-50%, -50%) scale(.96);
+  padding: 24px 32px;
+  min-width: 320px;
+  background: var(--panel-bg, rgba(10,14,28,.82));
+  border: 1px solid rgba(111, 251, 227, 0.3);
+  border-radius: var(--radius, 16px);
+  box-shadow: var(--panel-glow, 0 0 24px rgba(90,130,255,.18));
+  backdrop-filter: blur(10px);
+  text-align: center;
+  opacity: 0; pointer-events: none;
+  transition: opacity .25s ease, transform .25s ease;
+  user-select: none;
+  z-index: 60;
+}
+.ring-card.show { opacity: 1; pointer-events: auto; transform: translate(-50%, -50%) scale(1); }
+/* the hidden help overlay must not eat center-screen clicks (#hud > * wins pointer-events) */
+#hud .hud-help:not(.show) { pointer-events: none; }
+.ring-card h2 { font-size: 24px; margin-bottom: 4px; color: #6ffbe3; }
+.ring-card .rr-rank { font-size: 18px; color: var(--accent-warm, #ffd27f); margin-bottom: 14px; }
+.ring-card .rr-stats {
+  display: grid; grid-template-columns: auto auto;
+  gap: 6px 18px; margin: 0 auto 18px; text-align: left; font-size: 15px;
+}
+.ring-card .rr-stats .lbl { color: var(--text-dim, #9aa7c7); }
+.ring-card .rr-stats .v { text-align: right; color: var(--text-bright, #eef2ff); font-weight: 600; }
+.ring-card .rr-bonus { color: var(--accent-warm, #ffd27f); font-size: 14px; margin-bottom: 12px; }
+.ring-card .dismiss-btn {
+  padding: 8px 18px;
+  font: inherit; font-size: 15px;
+  color: var(--text-bright, #eef2ff);
+  background: rgba(111, 251, 227, 0.14);
+  border: 1px solid rgba(111, 251, 227, 0.35);
+  border-radius: 10px;
+  cursor: pointer;
+}
+.ring-card .dismiss-btn:hover { background: rgba(111, 251, 227, 0.28); }
+`;
+
+// ---------------------------------------------------------------------------
+// DOM construction
+
+function el(tag, className, text) {
+  const n = document.createElement(tag);
+  if (className) n.className = className;
+  if (text !== undefined) n.textContent = text;
+  return n;
+}
+
+function injectStyles(root) {
+  if (document.getElementById('hud-js-styles')) return;
+  const style = el('style');
+  style.id = 'hud-js-styles';
+  style.textContent = HUD_CSS;
+  (root.ownerDocument || document).head.appendChild(style);
+}
+
+function buildCrosshair(root) {
+  const crosshair = el('div', 'crosshair');
+  root.appendChild(crosshair);
+  return crosshair;
+}
+
+function buildReadout(root) {
+  const readout = el('div', 'readout');
+  const speedLine = el('div', null, 'Speed ');
+  const speedVal = el('strong');
+  speedLine.appendChild(speedVal);
+  const modeLine = el('div', null, 'Mode: ');
+  const modeVal = el('strong');
+  modeLine.appendChild(modeVal);
+  const targetLine = el('div', 'readout-target');
+  const takeoff = el('button', 'takeoff-btn', '🚀 Take off (L)');
+  takeoff.addEventListener('click', () => handlers.onTakeOff());
+  readout.append(speedLine, modeLine, targetLine, takeoff);
+  root.appendChild(readout);
+  return { readout, speedVal, modeVal, targetLine, takeoff };
+}
+
+function buildTimeScale(root) {
+  const panel = el('div', 'hud-timescale');
+  const label = el('label');
+  label.append('Time: ');
+  const val = el('strong', null, '1.0');
+  label.append(val, ' days/sec');
+  // Exponential slider: 0..100 → 0.01..1 days/sec (full right = 1.0).
+  const slider = document.createElement('input');
+  slider.type = 'range';
+  slider.min = '0';
+  slider.max = '100';
+  slider.step = '1';
+  slider.value = String(timeToSlider(1));
+  slider.addEventListener('input', () => {
+    const v = sliderToTime(Number(slider.value));
+    val.textContent = formatTimeScale(v);
+    handlers.onTimeScale(v);
+  });
+  const pill = el('button', 'assist-pill', 'AUTOPILOT');
+  pill.title = 'Flight-assist mode (R)';
+  pill.addEventListener('click', () => handlers.onAssistToggle());
+  panel.append(label, slider, pill);
+  root.appendChild(panel);
+  return { panel, val, slider, pill };
+}
+
+function buildRingRunUI(root) {
+  const strip = el('div', 'hud-ringrun');
+  const line = el('div');
+  const flashLine = el('span', 'rr-flash');
+  strip.append(line, flashLine);
+  root.appendChild(strip);
+  const card = el('div', 'ring-card');
+  card.setAttribute('role', 'dialog');
+  root.appendChild(card);
+  return { strip, line, flashLine, card };
+}
+
+function renderRingResult(card, r) {
+  card.textContent = '';
+  card.appendChild(el('h2', null, 'Ring Run Complete'));
+  card.appendChild(el('div', 'rr-rank', r.rank));
+  const stats = el('div', 'rr-stats');
+  const rows = [
+    ['Score', String(r.score)],
+    ['Rings hit', `${r.hits} / ${r.total}`],
+    ['Accuracy', `${Math.round(r.accuracy * 100)}%`],
+    ['Perfects', String(r.perfects)],
+    ['Best streak', `×${r.bestStreak}`],
+  ];
+  for (const [lbl, v] of rows) {
+    stats.appendChild(el('span', 'lbl', lbl));
+    stats.appendChild(el('span', 'v', v));
+  }
+  card.appendChild(stats);
+  if (r.perfectRun) card.appendChild(el('div', 'rr-bonus', '🌟 Perfect run bonus +500'));
+  const dismiss = el('button', 'dismiss-btn', 'Dismiss');
+  dismiss.addEventListener('click', () => hideRingRunResult());
+  card.appendChild(dismiss);
+}
+
+function buildNavList(root) {
+  const nav = el('ul', 'nav-list');
+  const items = new Map(); // bodyId -> li
+  for (const group of GROUPS) {
+    const members = BODIES.filter(group.match);
+    if (members.length === 0) continue;
+    nav.appendChild(el('li', 'nav-group-label', group.label));
+    for (const body of members) {
+      const li = el('li');
+      li.dataset.bodyId = body.id;
+      const emoji = el('span', 'nav-emoji', emojiFor(body));
+      li.appendChild(emoji);
+      li.appendChild(document.createTextNode(body.name));
+      if (body.type === 'moon' && body.parent) {
+        li.classList.add('nav-moon');
+        const parent = BODY_MAP[body.parent];
+        if (parent) li.appendChild(el('span', 'nav-parent', ` (${parent.name})`));
+      }
+      li.addEventListener('click', () => handlers.onSelectBody(body.id));
+      nav.appendChild(li);
+      items.set(body.id, li);
+    }
+  }
+  // Real deep-space probes (js/probes.js) — their own navigable section.
+  nav.appendChild(el('li', 'nav-group-label', 'Deep Space Probes'));
+  for (const probe of PROBE_INFO) {
+    const li = el('li');
+    li.dataset.bodyId = probe.id;
+    li.appendChild(el('span', 'nav-emoji', emojiFor(probe)));
+    li.appendChild(document.createTextNode(probe.name));
+    li.addEventListener('click', () => handlers.onSelectProbe(probe.id));
+    nav.appendChild(li);
+    items.set(probe.id, li);
+  }
+  root.appendChild(nav);
+  return { nav, items };
+}
+
+function buildHelp(root) {
+  const help = el('div', 'hud-help');
+  help.appendChild(el('h2', null, 'Controls'));
+  const table = el('table');
+  for (const [key, desc] of HELP_KEYS) {
+    const tr = el('tr');
+    tr.appendChild(el('td', 'k', key));
+    tr.appendChild(el('td', null, desc));
+    table.appendChild(tr);
+  }
+  help.appendChild(table);
+  help.appendChild(el('div', 'hud-help-hint', 'Press H to close'));
+  root.appendChild(help);
+  return help;
+}
+
+function buildInfoCard(root) {
+  const card = el('div', 'info-card');
+  card.setAttribute('role', 'dialog');
+  root.appendChild(card);
+  return card;
+}
+
+// ---------------------------------------------------------------------------
+// Time-scale slider mapping (exponential 0.01 – 1 days/sec; 100% = 1.0)
+
+const timeToSlider = v => Math.round(Math.log10(Math.max(v, 0.01) * 100) * 50);
+const sliderToTime = x => Math.round(Math.pow(10, x / 50 - 2) * 100) / 100;
+const formatTimeScale = v => (v < 1 ? v.toFixed(2) : v.toFixed(1));
+
+const FACTS_PER_CARD = 4;
+
+function shuffle(arr) {
+  const a = arr.slice();
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+// ---------------------------------------------------------------------------
+// Info card rendering
+
+function renderInfoCard(card, body) {
+  card.textContent = '';
+
+  const close = el('button', 'close-btn', '✕');
+  close.setAttribute('aria-label', 'Close');
+  close.addEventListener('click', () => hideInfoCard());
+  card.appendChild(close);
+
+  const head = el('div', 'card-head');
+  head.appendChild(el('span', 'card-emoji', emojiFor(body)));
+  const title = el('div');
+  title.appendChild(el('h2', null, body.name));
+  title.appendChild(el('div', 'card-type', `${TYPE_LABEL[body.type] || body.type}`));
+  head.appendChild(title);
+  card.appendChild(head);
+
+  const stats = el('div', 'stats-grid');
+  for (const [label, key] of STAT_ROWS) {
+    const value = body.stats[key];
+    if (value === undefined || value === null || value === '—') continue;
+    const wide = key === 'composition';
+    if (wide) stats.appendChild(el('h3', null, label));
+    else stats.appendChild(el('span', 'stat-label', `${label}: `));
+    stats.appendChild(el(wide ? 'p' : 'span', wide ? 'stat-wide' : '', String(value)));
+  }
+  card.appendChild(stats);
+
+  if (body.facts && body.facts.length > 0) {
+    const facts = body.facts;
+    card.appendChild(el('h3', null, 'Wow facts!'));
+    const ul = el('ul', 'facts-list');
+    let shown = null;
+    const fill = animate => {
+      // Random 4, no duplicates; on reshuffle, differ from the current set.
+      let set;
+      do { set = shuffle(facts).slice(0, Math.min(FACTS_PER_CARD, facts.length)); }
+      while (shown && set.every(f => shown.includes(f)));
+      shown = set;
+      ul.textContent = '';
+      for (const fact of set) {
+        const li = el('li');
+        li.appendChild(el('span', 'fact-emoji', '✨'));
+        li.appendChild(document.createTextNode(fact));
+        ul.appendChild(li);
+      }
+      if (animate) {
+        ul.classList.remove('fact-swap');
+        void ul.offsetWidth; // restart the CSS animation
+        ul.classList.add('fact-swap');
+      }
+    };
+    fill(false);
+    card.appendChild(ul);
+    if (facts.length > FACTS_PER_CARD) {
+      const more = el('button', 'more-facts-btn', '🔄 More facts');
+      more.addEventListener('click', () => fill(true));
+      card.appendChild(more);
+    }
+  }
+
+  if (body.didYouKnow) {
+    card.appendChild(el('div', 'did-you-know', `💡 Did you know? ${body.didYouKnow}`));
+  }
+}
+
+
+function updateRingStrip(line, flashLine, rr) {
+  line.textContent = `Ring ${rr.ring}/${rr.total}  ·  `;
+  line.appendChild(el('strong', null, String(rr.score)));
+  line.appendChild(document.createTextNode(`  ·  streak ×${rr.streak}`));
+  flashLine.textContent = rr.flash || '';
+  flashLine.classList.toggle('warn', rr.flash === 'MISS');
+}
+// ---------------------------------------------------------------------------
+// Key handling (Tab nav, H help, F info over target, Esc take off when landed)
+
+function onKeyDown(e) {
+  const tag = document.activeElement && document.activeElement.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  switch (e.key) {
+    case 'Tab': {
+      e.preventDefault();
+      const opening = !els.nav.classList.contains('open');
+      if (opening) els.nav.dataset.lockedBefore = document.pointerLockElement ? '1' : '0';
+      els.nav.classList.toggle('open');
+      // the destination list is mouse-driven: free the pointer when it opens
+      // (only if it was locked), and hand navigation mode back when it closes
+      if (opening) {
+        if (document.pointerLockElement) document.exitPointerLock();
+      } else if (els.nav.dataset.lockedBefore === '1') {
+        document.querySelector('canvas')?.requestPointerLock?.();
+      }
+      break;
+    }
+    case 'h': case 'H':
+      els.help.classList.toggle('show');
+      break;
+    case 'f': case 'F':
+      if (latest.targetId && (BODY_MAP[latest.targetId] || PROBE_MAP[latest.targetId])) showInfoCard(latest.targetId);
+      break;
+    case 'r': case 'R':
+      handlers.onAssistToggle();
+      break;
+    case 'Escape':
+      if (latest.mode === 'LANDED') handlers.onTakeOff();
+      break;
+    default:
+      break;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+
+export function initHUD(root, h) {
+  handlers = h;
+  injectStyles(root);
+
+  buildCrosshair(root);
+  const readout = buildReadout(root);
+  const timeScale = buildTimeScale(root);
+  const ringRunUI = buildRingRunUI(root);
+  const nav = buildNavList(root);
+  const help = buildHelp(root);
+  const card = buildInfoCard(root);
+
+  els = {
+    speedVal: readout.speedVal,
+    modeVal: readout.modeVal,
+    targetLine: readout.targetLine,
+    takeoff: readout.takeoff,
+    tsVal: timeScale.val,
+    tsSlider: timeScale.slider,
+    nav: nav.nav,
+    navItems: nav.items,
+    help,
+    card,
+    assistPill: timeScale.pill,
+    rrStrip: ringRunUI.strip,
+    rrLine: ringRunUI.line,
+    rrFlash: ringRunUI.flashLine,
+    ringCard: ringRunUI.card,
+  };
+
+  window.addEventListener('keydown', onKeyDown);
+
+  // Right-click closes the info card (left-click stays reserved for cycling
+  // facts / reticle picking); suppress the browser menu while pointer-locked.
+  document.addEventListener('contextmenu', (e) => {
+    if (document.pointerLockElement) e.preventDefault();
+    if (els.card.classList.contains('show')) {
+      e.preventDefault();
+      hideInfoCard();
+    }
+  });
+  return els;
+}
+
+export function updateHUD(state) {
+  if (!els || !state) return;
+  latest = { ...latest, ...state };
+
+  els.speedVal.textContent = `${Math.round(latest.speed)} u/s`;
+  els.modeVal.textContent = MODE_LABEL[latest.mode] || latest.mode;
+
+  const target = latest.targetId ? (BODY_MAP[latest.targetId] || PROBE_MAP[latest.targetId]) : null;
+  els.targetLine.textContent = target ? `Target: ${emojiFor(target)} ${target.name}` : '';
+  els.takeoff.classList.toggle('show', latest.mode === 'LANDED');
+
+  // Sync nav selection.
+  for (const [id, li] of els.navItems) li.classList.toggle('selected', id === latest.targetId);
+
+  // Flight-assist pill (AUTOPILOT / RING RUN) + ring-run strip.
+  if (state.assist !== undefined) {
+    const run = state.assist === 'RINGRUN';
+    els.assistPill.textContent = run ? 'RING RUN' : 'AUTOPILOT';
+    els.assistPill.classList.toggle('rings', run);
+  }
+  const rr = state.ringRun;
+  els.rrStrip.classList.toggle('show', !!rr);
+  if (rr) updateRingStrip(els.rrLine, els.rrFlash, rr);
+
+  // Keep the slider in sync when timeScale changed elsewhere (programmatic
+  // .value assignment does not fire 'input', so no feedback loop).
+  if (state.timeScale !== undefined && state.timeScale !== null) {
+    const v = state.timeScale;
+    els.tsSlider.value = String(timeToSlider(v));
+    els.tsVal.textContent = formatTimeScale(v);
+  }
+}
+
+export function showInfoCard(bodyId) {
+  if (!els) return;
+  const body = BODY_MAP[bodyId] || PROBE_MAP[bodyId];
+  if (!body) return;
+  renderInfoCard(els.card, body);
+  els.card.classList.add('show');
+}
+
+export function hideInfoCard() {
+  if (!els) return;
+  els.card.classList.remove('show');
+}
+
+export function showRingRunResult(result) {
+  if (!els) return;
+  renderRingResult(els.ringCard, result);
+  els.ringCard.classList.add('show');
+}
+
+export function hideRingRunResult() {
+  if (!els) return;
+  els.ringCard.classList.remove('show');
+}

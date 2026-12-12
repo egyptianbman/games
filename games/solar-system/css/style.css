@@ -1,0 +1,254 @@
+/* ==========================================================================
+   Solar Voyager — global reset + HUD styling foundations.
+   Class contract for js/hud.js (later slice) — use these exact classes:
+     .crosshair          center-screen aiming dot
+     .readout            top-left speed / target display
+     .nav-list (+.open)  right-side body list, Tab-toggled
+     .info-card (+.show) bottom-left kid-friendly fact panel
+     .splash (+.hidden)  fullscreen loading splash (in index.html)
+   ========================================================================== */
+
+:root {
+  /* palette */
+  --space-black: #05070f;
+  --panel-bg: rgba(10, 14, 28, 0.72);
+  --panel-border: rgba(140, 170, 255, 0.22);
+  --panel-glow: 0 0 24px rgba(90, 130, 255, 0.18);
+  --text-bright: #eef2ff;
+  --text-dim: #9aa7c7;
+  --accent: #7fb4ff;
+  --accent-warm: #ffd27f;
+  --radius: 16px;
+  --font-stack: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue",
+    Arial, sans-serif;
+}
+
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+html,
+body {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--space-black);
+  color: var(--text-bright);
+  font-family: var(--font-stack);
+}
+
+/* Fullscreen canvas: renderer's <canvas> always fills the viewport, and the
+   rule below keeps it correct across window resizes (main.js also calls
+   renderer.setSize on 'resize'). */
+canvas {
+  position: fixed;
+  inset: 0;
+  display: block;
+  width: 100vw;
+  height: 100vh;
+}
+
+@media (max-width: 700px) {
+  :root {
+    --radius: 12px;
+  }
+  .info-card {
+    max-width: calc(100vw - 32px);
+  }
+}
+
+/* --- HUD root ------------------------------------------------------------- */
+
+#hud {
+  position: fixed;
+  inset: 0;
+  pointer-events: none; /* panels re-enable it individually */
+  z-index: 10;
+}
+
+#hud > * {
+  pointer-events: auto;
+}
+
+/* --- crosshair ------------------------------------------------------------- */
+
+.crosshair {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  width: 6px;
+  height: 6px;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  background: rgba(238, 242, 255, 0.85);
+  box-shadow: 0 0 6px rgba(127, 180, 255, 0.9), 0 0 18px rgba(127, 180, 255, 0.4);
+  pointer-events: none;
+}
+
+/* --- speed / target readout (top-left) -------------------------------------- */
+
+.readout {
+  position: fixed;
+  top: 20px;
+  left: 20px;
+  padding: 12px 18px;
+  background: var(--panel-bg);
+  border: 1px solid var(--panel-border);
+  border-radius: var(--radius);
+  box-shadow: var(--panel-glow);
+  backdrop-filter: blur(8px);
+  font-size: 15px;
+  line-height: 1.6;
+  color: var(--text-dim);
+  user-select: none;
+}
+
+.readout strong {
+  color: var(--text-bright);
+  font-weight: 600;
+}
+
+.readout .readout-target {
+  color: var(--accent-warm);
+}
+
+/* --- nav list (right side, Tab-toggled) ------------------------------------- */
+
+.nav-list {
+  position: fixed;
+  top: 50%;
+  right: 20px;
+  transform: translateY(-50%) translateX(calc(100% + 32px));
+  width: 220px;
+  max-height: 76vh;
+  overflow-y: auto;
+  padding: 14px;
+  background: var(--panel-bg);
+  border: 1px solid var(--panel-border);
+  border-radius: var(--radius);
+  box-shadow: var(--panel-glow);
+  backdrop-filter: blur(8px);
+  list-style: none;
+  transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+  user-select: none;
+}
+
+.nav-list.open {
+  transform: translateY(-50%) translateX(0);
+}
+
+.nav-list li {
+  padding: 9px 12px;
+  border-radius: 10px;
+  font-size: 16px;
+  color: var(--text-dim);
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.nav-list li:hover,
+.nav-list li.selected {
+  background: rgba(127, 180, 255, 0.16);
+  color: var(--text-bright);
+}
+
+.nav-list li .nav-emoji {
+  margin-right: 8px;
+}
+
+/* --- info card (bottom-left, kid-friendly) ----------------------------------- */
+
+.info-card {
+  position: fixed;
+  bottom: 24px;
+  left: 24px;
+  max-width: 420px;
+  padding: 22px 26px;
+  background: var(--panel-bg);
+  border: 1px solid var(--panel-border);
+  border-radius: var(--radius);
+  box-shadow: var(--panel-glow), 0 8px 32px rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(10px);
+  opacity: 0;
+  transform: translateY(16px);
+  transition: opacity 0.3s ease, transform 0.3s ease;
+}
+
+.info-card.show {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.info-card h2 {
+  font-size: 28px;
+  margin-bottom: 10px;
+  text-shadow: 0 0 16px rgba(127, 180, 255, 0.55);
+}
+
+.info-card p,
+.info-card li {
+  font-size: 18px;
+  line-height: 1.55;
+  color: var(--text-bright);
+  margin-bottom: 8px;
+}
+
+.info-card ul {
+  list-style: none;
+}
+
+.info-card .fact-emoji {
+  margin-right: 8px;
+}
+
+.info-card .did-you-know {
+  color: var(--accent-warm);
+  font-style: italic;
+}
+
+/* --- loading splash ---------------------------------------------------------- */
+
+.splash {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: radial-gradient(ellipse at center, #0b1024 0%, var(--space-black) 70%);
+  transition: opacity 0.6s ease;
+}
+
+.splash.hidden {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.splash-inner {
+  text-align: center;
+}
+
+.splash-emoji {
+  font-size: 64px;
+  animation: splash-float 2.4s ease-in-out infinite;
+}
+
+.splash h1 {
+  margin-top: 12px;
+  font-size: 40px;
+  letter-spacing: 2px;
+  text-shadow: 0 0 24px rgba(127, 180, 255, 0.6);
+}
+
+.splash p {
+  margin-top: 10px;
+  color: var(--text-dim);
+  font-size: 17px;
+}
+
+@keyframes splash-float {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-12px); }
+}
