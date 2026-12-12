@@ -18,7 +18,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
+        with:
+          # v6 initializes the local repo with the remote's object format
+          # (actions/checkout#2439); v4 fails on this SHA-256 repo with
+          # "mismatched algorithms: client sha1; server sha256".
+          ref: ${{ github.ref_name }}
 
       - name: Set up Buildx
         uses: docker/setup-buildx-action@v3
