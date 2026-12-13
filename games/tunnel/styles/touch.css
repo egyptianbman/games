@@ -1,0 +1,70 @@
+/* Touch-only layer. Injected at runtime by src/core/input.js when
+   (pointer: coarse) matches — desktop never loads this file. Tokens
+   (--surface, --border, --accent, --warn, --fg, --muted) come from
+   styles/main.css, which is linked first. */
+
+canvas {
+  /* Kill iOS scroll / rubber-band / pinch and long-press callout on the
+     play surface so drags steer instead of scrolling. */
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+/* Bottom-right cluster, clear of the HUD's bottom row (speed bar is left/
+   centre) and above the home-indicator safe area. */
+.touch-controls {
+  position: fixed;
+  right: calc(14px + env(safe-area-inset-right, 0px));
+  bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+  display: flex;
+  align-items: flex-end;
+  gap: 14px;
+  /* Above the overlay's dim backdrop so ⏸ can also resume while paused. */
+  z-index: 30;
+}
+
+.touch-btn {
+  pointer-events: auto;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid var(--border, rgba(120, 180, 230, 0.28));
+  background: var(--surface, rgba(8, 14, 26, 0.82));
+  color: var(--fg, #e8f2ff);
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  text-shadow: 0 0 12px rgba(89, 215, 255, 0.5);
+  box-shadow: 0 0 18px rgba(89, 215, 255, 0.16);
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Big hold target (>= 64px), cyan at rest ... */
+.touch-btn--boost {
+  width: 84px;
+  height: 84px;
+  font-size: 38px;
+  border-color: rgba(89, 215, 255, 0.55);
+}
+
+/* ... amber while engaged, matching the .hud-value--combo hot state. */
+.touch-btn--boost.held {
+  border-color: var(--warn, #ffd166);
+  color: var(--warn, #ffd166);
+  box-shadow: 0 0 26px rgba(255, 209, 102, 0.45);
+}
+
+/* Smaller secondary tap target. */
+.touch-btn--pause {
+  width: 56px;
+  height: 56px;
+  font-size: 24px;
+  color: var(--muted, #7f93ad);
+}
+
+.touch-btn--pause.held { color: var(--fg, #e8f2ff); }
