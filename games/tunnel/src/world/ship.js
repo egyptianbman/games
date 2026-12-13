@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { CONFIG } from '../config.js';
+import { CONFIG, SHIP_DERIVED } from '../config.js';
 
 // Scratch — update/reset paths must not allocate.
 const _v1 = new THREE.Vector3();
@@ -205,9 +205,10 @@ export function createShip(scene) {
       _qRoll.setFromAxisAngle(_axisZ, ship.roll);
       hull.quaternion.multiply(_qRoll);
 
-      // Engine glow: brightness and length track the speed fraction.
+      // Engine glow: brightness and length track the speed fraction, scaled to
+      // the boosted ceiling so the glow peaks exactly at max attainable speed.
       const t = clamp(
-        (ship.speed - cfg.baseSpeed) / (cfg.maxSpeed - cfg.baseSpeed),
+        (ship.speed - cfg.baseSpeed) / (SHIP_DERIVED.boostMax - cfg.baseSpeed),
         0,
         1,
       );

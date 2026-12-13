@@ -103,6 +103,9 @@ export const CONFIG = Object.freeze({
     clipSlowdown: 0.55,     // speed multiplier applied after a clip
     missSlowdown: 0.40,
     bestKey: 'ringrunner.best.v1',
+    leaderboardKey: 'ringrunner.leaderboard.v1',
+    nameKey: 'ringrunner.name.v1',
+    leaderboardSize: 5,
   }),
 
   // ---- hud ----
@@ -182,4 +185,12 @@ export const CONFIG = Object.freeze({
       filterEnd: 170,       // lowpass sweep end, Hz — the burst dies into a rumble
     }),
   }),
+});
+
+// Speeds the player can actually reach. The velocity bar and engine glow must
+// scale against the boosted ceiling (baseSpeed * boostMultiplier), not the raw
+// maxSpeed cap — otherwise they can never fill and boost feels unrewarding.
+// Derived from CONFIG rather than hand-copied so the two can never drift.
+export const SHIP_DERIVED = Object.freeze({
+  boostMax: Math.min(CONFIG.ship.maxSpeed, CONFIG.ship.baseSpeed * CONFIG.ship.boostMultiplier),
 });

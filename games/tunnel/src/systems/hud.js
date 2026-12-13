@@ -1,5 +1,6 @@
 import { CONFIG } from '../config.js';
 import { formatScore } from './scoring.js';
+import { insertScore, sanitizeName, saveBoard, saveName } from './leaderboard.js';
 
 const BUTTONS = {
   start: 'btn-start',
@@ -63,6 +64,53 @@ export function createHud() {
     combo: document.getElementById('go-combo'),
     best: document.getElementById('go-best'),
   };
+
+  // ---- gameover leaderboard ----
+  const boardEl = document.getElementById('go-board');
+  const nameForm = document.getElementById('go-name-form');
+  const nameInput = document.getElementById('go-name');
+  const saveBtn = document.getElementById('go-save');
+  let boardEntries = [];
+  let boardScore = 0;        // score of the run that just ended, for insertScore
+  let savedMark = null;      // {name, score} of the entry just saved, for highlight
+  let savedTimer = 0;
+
+  function renderBoard() {
+    boardEl.textContent = '';
+    for (const entry of boardEntries) {
+      const li = document.createElement('li');
+      // Names go in via textContent only — never innerHTML from storage.
+      if (savedMark && entry.name === savedMark.name && entry.score === savedMark.score) {
+        li.dataset.saved = 'true';
+      }
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'board-name';
+      nameSpan.textContent = entry.name;
+      const scoreSpan = document.createElement('span');
+      scoreSpan.className = 'board-score';
+      scoreSpan.textContent = formatScore(entry.score);
+      li.append(nameSpan, scoreSpan);
+      boardEl.appendChild(li);
+    }
+  }
+
+  nameForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const name = sanitizeName(nameInput.value);
+    saveName(name);
+    boardEntries = insertScore(boardEntries, { name, score: boardScore });
+    saveBoard(boardEntries);
+    savedMark = { name, score: boardScore };
+    renderBoard();
+    // Brief 'Saved ✓' acknowledgement, then collapse the form.
+    saveBtn.textContent = 'Saved \u2713';
+    clearTimeout(savedTimer);
+    savedTimer = setTimeout(() => {
+      savedTimer = 0;
+      saveBtn.textContent = 'Save score';
+      nameForm.hidden = true;
+    }, 900);
+  });
 
   const pips = [];
   const wired = [];
@@ -256,6 +304,18 @@ export function createHud() {
       writeText(results.perfect, String(r.perfects));
       writeText(results.combo, String(r.bestCombo));
       writeText(results.best, formatScore(r.best));
+
+      // Fresh run's results: drop any previous save state, show the board
+      // whether or not this run qualified, and pre-fill the pilot name.
+      clearTimeout(savedTimer);
+      savedTimer = 0;
+      saveBtn.textContent = 'Save score';
+      savedMark = null;
+      boardEntries = r.board || [];
+      boardScore = r.score;
+      renderBoard();
+      nameInput.value = r.pilotName || '';
+      nameForm.hidden = !r.qualified;
     },
 
     bind(action, handler) {
@@ -292,6 +352,8 @@ export function createHud() {
       }
       wired.length = 0;
       clearTimeout(toastTimer);
+      clearTimeout(savedTimer);
+      savedTimer = 0;
       cancelAnimationFrame(flashFrame);
       toastTimer = 0;
       flashFrame = 0;

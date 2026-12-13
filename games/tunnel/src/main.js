@@ -8,7 +8,7 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 
-import { CONFIG } from './config.js';
+import { CONFIG, SHIP_DERIVED } from './config.js';
 import { createState, resetRun } from './core/state.js';
 import { createLoop } from './core/loop.js';
 import { createInput } from './core/input.js';
@@ -21,6 +21,7 @@ import { createNebula } from './world/nebula.js';
 import { createEffects } from './world/effects.js';
 import { createShields } from './systems/shields.js';
 import { computePassScore, loadBest, saveBest } from './systems/scoring.js';
+import { loadBoard, loadName, qualifies } from './systems/leaderboard.js';
 import { createAudio } from './systems/audio.js';
 import { createHud } from './systems/hud.js';
 import { judgePass, safetyCheck } from './systems/judge.js';
@@ -122,7 +123,7 @@ function beginRun() {
   hud.setScore(0);
   hud.setCombo(1, 0);
   hud.setShields(shields.value(state), CONFIG.run.maxShields);
-  hud.setSpeed(state.ship.speed, CONFIG.ship.maxSpeed);
+  hud.setSpeed(state.ship.speed, SHIP_DERIVED.boostMax);
   hud.setRing(0);
   syncBest();
 
@@ -169,12 +170,18 @@ function endRun() {
   }
   syncBest();
 
+  // Hand the board pipeline to the HUD: it renders the table, shows the name
+  // form only when this run earns a slot, and owns the save round-trip.
+  const board = loadBoard();
   hud.setResults({
     score: state.run.score,
     rings: state.run.passes,
     bestCombo: state.run.bestCombo,
     best,
     perfects: state.run.perfects,
+    board,
+    qualified: qualifies(state.run.score, board),
+    pilotName: loadName(),
   });
   hud.setMode('gameover');
   audio.stopEngine();
@@ -197,9 +204,12 @@ function applyJudgement(j) {
     });
 
     run.score += points;
-    run.combo += 1;
-    run.bestCombo = Math.max(run.bestCombo, run.combo);
     run.passes += 1;
+    // Only a PERFECT feeds the streak. A clean pass scores with the streak as
+    // it stood before this pass, then breaks the chain — bestCombo still
+    // remembers the highest streak actually reached.
+    run.bestCombo = Math.max(run.bestCombo, run.combo + (tier === 'perfect' ? 1 : 0));
+    run.combo = tier === 'perfect' ? run.combo + 1 : 0;
     if (tier === 'perfect') run.perfects += 1;
 
     audio.playPass(tier);
@@ -208,7 +218,8 @@ function applyJudgement(j) {
       tier, points, multiplier,
     });
     hud.setScore(run.score);
-    hud.setCombo(multiplier, run.combo);
+    if (tier === 'perfect') hud.setCombo(multiplier, run.combo);
+    else hud.setCombo(1, 0);
     return;
   }
 
@@ -324,7 +335,7 @@ function onFrame(dt, elapsed) {
     if (state.rings.index !== lastRingIndex) {
       lastRingIndex = state.rings.index;
       hud.setRing(lastRingIndex);
-      hud.setSpeed(state.ship.speed, CONFIG.ship.maxSpeed);
+      hud.setSpeed(state.ship.speed, SHIP_DERIVED.boostMax);
     }
   }
 
