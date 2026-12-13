@@ -344,6 +344,107 @@ html, body {
 
 .hint span { color: var(--warn); font-variant-numeric: tabular-nums; }
 
+/* ---- gameover leaderboard ---- */
+
+.board-title {
+  margin: 0;
+  font-size: clamp(11px, 1.5vmin, 15px);
+  font-weight: 700;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.board {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  list-style: none;
+  counter-reset: board-rank;
+  display: grid;
+  gap: 6px;
+  font-size: clamp(12px, 1.6vmin, 16px);
+}
+
+/* An empty board says nothing — let it take no space in the panel. */
+.board:empty { display: none; }
+
+.board li {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  padding: 6px 10px;
+  border-bottom: 1px solid rgba(120, 180, 230, 0.12);
+}
+
+.board li::before {
+  counter-increment: board-rank;
+  content: counter(board-rank) ".";
+  min-width: 1.6em;
+  text-align: right;
+  color: var(--muted);
+}
+
+.board .board-name {
+  flex: 1;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.board .board-score {
+  color: var(--fg);
+  font-variant-numeric: tabular-nums;
+}
+
+/* The entry just saved glows so the family sees their run land. */
+.board li[data-saved="true"] .board-name,
+.board li[data-saved="true"] .board-score {
+  color: var(--good);
+  text-shadow: 0 0 12px rgba(127, 255, 212, 0.6);
+}
+
+.name-form {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+}
+
+.name-form[hidden] { display: none; }
+
+.name-form label {
+  color: var(--muted);
+  font-size: clamp(10px, 1.3vmin, 13px);
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+.name-form input {
+  flex: 1 1 160px;
+  min-width: 0;
+  min-height: 44px; /* generous tap target for the family iPad */
+  padding: 8px 12px;
+  font: inherit;
+  color: var(--fg);
+  background: rgba(10, 20, 34, 0.6);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.name-form input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.name-form .btn {
+  min-height: 44px;
+  letter-spacing: 0.14em;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .hud-popup[data-show="true"] { animation-duration: 500ms; }
   .btn { transition: none; }

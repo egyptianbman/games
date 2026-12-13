@@ -82,6 +82,14 @@
         <div><dt>Best combo</dt><dd id="go-combo">0</dd></div>
         <div><dt>Best ever</dt><dd id="go-best">0</dd></div>
       </dl>
+      <h3 class="board-title">Top runs</h3>
+      <ol id="go-board" class="board"></ol>
+      <form id="go-name-form" class="name-form" hidden>
+        <label for="go-name">Pilot name</label>
+        <input id="go-name" type="text" maxlength="16" autocomplete="off"
+               autocapitalize="words" spellcheck="false">
+        <button id="go-save" class="btn btn--ghost" type="submit">Save score</button>
+      </form>
       <button id="btn-restart" class="btn" type="button">Retry</button>
       <button id="btn-menu" class="btn btn--ghost" type="button">Menu</button>
     </section>
