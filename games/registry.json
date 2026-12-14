@@ -17,6 +17,15 @@
       "tags": ["exploration", "3d", "space", "learning"],
       "cover": "assets/img/covers/solar-system.jpg",
       "url": "games/solar-system/index.html"
+    },
+    {
+      "slug": "purrfect-stack",
+      "title": "Purrfect Stack",
+      "creator": "Anna",
+      "description": "Pull adorable kittens from a magic bag and stack them to the moon. Every wobble counts — and the tower always topples eventually.",
+      "tags": ["casual", "3d", "cats", "stacking"],
+      "cover": "assets/img/covers/purrfect-stack.jpg",
+      "url": "games/purrfect-stack/index.html"
     }
   ]
 }
