@@ -414,9 +414,11 @@ button {
   transition: opacity 0.45s ease;
 }
 
-/* Auto-hide: near-invisible AND inert after inactivity (pointer-events:none
-   so a dim pill can never eat a game tap); any pointer activity wakes it. */
-.pill.is-dim { opacity: 0.06; pointer-events: none; }
+/* Auto-hide: dimmed after inactivity but still clickable — the first tap
+   wakes it (window pointerdown listener), hover wakes on desktop. Never
+   pointer-events:none: an untappable bar reads as broken. */
+.pill.is-dim { opacity: 0.15; }
+.pill.is-dim:hover,
 .pill.is-dim:focus-within { opacity: 1; }
 
 .pill-btn {
