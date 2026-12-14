@@ -395,7 +395,10 @@ button {
 .pill {
   position: fixed;
   left: 50%;
-  bottom: 18px;
+  /* Top-center: the bottom edge belongs to the games' touch controls
+     (Solar Voyager's cluster, Ring Runner's HUD); top-center is empty in
+     both games. */
+  top: 14px;
   transform: translateX(-50%);
   z-index: 60;
   display: flex;
@@ -411,9 +414,9 @@ button {
   transition: opacity 0.45s ease;
 }
 
-/* Auto-hide: near-invisible after inactivity; hover/tap brings it back */
-.pill.is-dim { opacity: 0.06; }
-.pill.is-dim:hover,
+/* Auto-hide: near-invisible AND inert after inactivity (pointer-events:none
+   so a dim pill can never eat a game tap); any pointer activity wakes it. */
+.pill.is-dim { opacity: 0.06; pointer-events: none; }
 .pill.is-dim:focus-within { opacity: 1; }
 
 .pill-btn {
