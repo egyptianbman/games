@@ -9,6 +9,7 @@ const SETTLE_TIMEOUT = 4;      // seconds before a drop force-settles
 const TOPPLE_TIME = 2.5;       // tumbling duration before game over
 const PERFECT_DIST = 0.12;
 const GOOD_DIST = 0.35;
+const STACK_REACH = 0.6;       // 2× cat half-width: farther than this can't touch the tower — no second stack
 const BED_MISS_X = 0.95; // off-bed landing = fall = run over (kitten-bed footprint + slack)
 const BED_MISS_Z = 0.75;
 const PURR_STREAK = 5;         // consecutive settles before the purr starts
@@ -80,10 +81,11 @@ export function createGameplay({ THREE, physics, bag, hud, audio, rng }) {
     const cat = createCat({ rng, scale: 0.9 + rng() * 0.3 });
     heldCat = cat;
     heldGroup.add(cat.group);
-    // Spawn at the bag's mouth (holdPoint is local to the bag group).
+    // Appear at the pointer's x — not last drop's x — so a quick click drops
+    // the kitten where you clicked (off the bed side = run over).
     const mouth = bag.holdPoint.clone();
     bag.group.localToWorld(mouth);
-    cat.group.position.copy(mouth);
+    cat.group.position.set(targetX, mouth.y, mouth.z);
     cat.group.rotation.set(0, 0, 0);
     api.state = 'held';
   }
@@ -128,7 +130,10 @@ export function createGameplay({ THREE, physics, bag, hud, audio, rng }) {
   function pointerDown(x, y) {
     // Aim at the pointer BEFORE pulling, so a bare click never auto-drops
     // a freebie cat in the middle; the kitten arcs out of the bag to your hand.
-    if (api.state === 'aiming') return spawnCat();
+    if (api.state === 'aiming') {
+      setTargetFromX(x);
+      return spawnCat();
+    }
     // Pressed while a cat is still dropping: queue it so early pulls chain.
     if (api.state === 'dropping' || api.state === 'settling') queuedPull = true;
   }
@@ -183,11 +188,17 @@ export function createGameplay({ THREE, physics, bag, hud, audio, rng }) {
       axisZ = entry.cat.group.position.z;
     }
 
-    // The kitten bed is the only safe landing: a cat that settles OFF the bed
-    // fell — the run is over. This also kills click-spam dropping.
+    // No second stack: the first cat's spot is the run's axis. A cat that
+    // settles off the bed (first drop) or beyond the tower's reach fell —
+    // the run is over. This also kills click-spam dropping.
     const gp = entry.cat.group.position;
-    if (Math.abs(gp.x) > BED_MISS_X || Math.abs(gp.z) > BED_MISS_Z) {
+    const dist = Math.hypot(gp.x - axisX, gp.z - axisZ);
+    if (landed.length === 1 && (Math.abs(gp.x) > BED_MISS_X || Math.abs(gp.z) > BED_MISS_Z)) {
       triggerTopple({ reason: 'miss' });
+      return;
+    }
+    if (landed.length > 1 && dist > STACK_REACH) {
+      triggerTopple({ reason: 'spread' });
       return;
     }
     streak++;
@@ -196,7 +207,6 @@ export function createGameplay({ THREE, physics, bag, hud, audio, rng }) {
     // Score by horizontal distance from the stack axis (first landed cat).
     api.cats = landed.length;
     api.points += 2;
-    const dist = Math.hypot(entry.cat.group.position.x - axisX, entry.cat.group.position.z - axisZ);
     if (dist < PERFECT_DIST) {
       api.points += 1;
       api.combo += 1;
@@ -224,8 +234,9 @@ export function createGameplay({ THREE, physics, bag, hud, audio, rng }) {
       heldGroup.remove(heldCat.group);
       heldCat = null;
     }
+    for (const e of physics.bodies) e.body.wakeUp(); // sleeping tower must fall with the struck cat
     audio.stopPurr();
-    audio.play(rng() < 0.5 ? 'meow-begging' : 'meow-high');
+    audio.play(rng() < 0.5 ? 'meow-begging' : 'meow-d');
     hud.toast('Oh furget!', 'info');
   }
 
@@ -260,6 +271,7 @@ export function createGameplay({ THREE, physics, bag, hud, audio, rng }) {
       }
       case 'dropping': {
         physics.step(dt);
+        heldCat?.update?.(dt, t); // sploing tween must finish mid-air, not after landing
         if (activeEntry) {
           syncEntryToMesh(activeEntry);
           api.state = 'settling';
@@ -268,6 +280,7 @@ export function createGameplay({ THREE, physics, bag, hud, audio, rng }) {
       }
       case 'settling': {
         physics.step(dt);
+        heldCat?.update?.(dt, t);
         if (activeEntry) {
           syncEntryToMesh(activeEntry);
           settleTimer += dt;

@@ -751,7 +751,7 @@ export function createScene({ THREE: T, variant } = {}) {
       group.add(wall);
       const portR = 1.9;
       const portView = new THREE.Mesh(new THREE_.CircleGeometry(portR, 40), new THREE_.MeshBasicMaterial({ map: spaceTexture(), fog: false }));
-      portView.position.set(0, FEET_Y + 3.4, -4.0);
+      portView.position.set(0, FEET_Y + 3.4, -3.99); // 1cm off the wall face: was coplanar (z-fight)
       group.add(portView);
       const portFrame = new THREE.Mesh(new THREE_.TorusGeometry(portR + 0.05, 0.16, 10, 40), hull);
       portFrame.position.set(0, FEET_Y + 3.4, -3.98);

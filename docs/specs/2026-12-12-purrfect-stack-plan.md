@@ -238,3 +238,22 @@ pause clock.
   mid-frame.
 - **Cats/scene polish:** smile is one wide soft arc (two tiny arcs read as
   teeth at play scale); space texture supersampled 4× (porthole moiré gone).
+
+## Rev 3 — playtest feedback (2026-12-14)
+- **No second stack:** the first cat's spot is the run's axis; a cat that
+  settles beyond the tower's reach (2× cat half-width) can't be part of the
+  stack — run over. Off-bed drops and click-spam were already fatal.
+- **Spawn at the pointer:** a bag press aims before spawning, and the kitten
+  appears at the pointer's x — clicking the bag drops it beside the bed
+  (run over), never at the previous cat's spot.
+- **Lies down mid-air:** the sploing pose tween now runs during the drop, so
+  kittens land flat instead of sitting then flopping after a height-scaled
+  delay.
+- **Faster re-arm on tall stacks:** settle thresholds loosened (jitter on a
+  wobbly tower kept resetting the hold, so re-arm time grew with height).
+- **Topple sync:** all bodies wake when a topple starts — the struck cat no
+  longer slides before the tower renders falling.
+- **Spaceship porthole:** backdrop moved 1cm off the wall face (z-fighting).
+- **Audio/credit cleanup:** meow-high removed (two-burst blip, not a meow;
+  meow-food deleted unreferenced); "Made by Anna ♥" removed from the in-game
+  modals (the portal card carries the credit).

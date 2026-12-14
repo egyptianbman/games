@@ -3,9 +3,9 @@ import * as CANNON from 'cannon-es';
 
 const FIXED_DT = 1 / 120;
 const MAX_SUBSTEPS = 5;
-const SETTLE_SPEED = 0.15;      // |v| threshold
-const SETTLE_SPIN = 0.2;        // |ω| threshold
-const SETTLE_HOLD = 0.4;        // sustained seconds before "settled"
+const SETTLE_SPEED = 0.3;      // |v| threshold — loose: tower jitter kept resetting the hold,
+const SETTLE_SPIN = 0.4;       // |ω| threshold   so re-arm time grew with stack height
+const SETTLE_HOLD = 0.25;      // sustained seconds before "settled"
 const TOPPLE_DROP = 0.35;       // fall below resting y
 const TOPPLE_TILT = (55 * Math.PI) / 180; // tilt from upright
 const FLOOR_Y = 0.25;           // cat touching the floor while stacked
@@ -97,7 +97,7 @@ export function createPhysics() {
     if (entry.settled) return true;
     const v = entry.body.velocity.length();
     const w = entry.body.angularVelocity.length();
-    if (v < SETTLE_SPEED && w < SETTLE_SPIN) {
+    if (entry.body.sleepState === CANNON.Body.SLEEPING || (v < SETTLE_SPEED && w < SETTLE_SPIN)) {
       entry.settleHold += FIXED_DT; // frame-agnostic: caller runs ~per-frame; bounded error
       if (entry.settleHold >= SETTLE_HOLD) {
         entry.settled = true;

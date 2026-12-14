@@ -85,7 +85,7 @@ const gameplay = createGameplay({
   rng: createRng(((Date.now() ^ Math.floor(Math.random() * 0xffffffff)) >>> 0)),
 });
 scene.add(gameplay.sceneObjects.heldGroup, gameplay.sceneObjects.landedGroups);
-window.__pf = { gameplay, bag, physics, get cameraRig() { return cameraRig; } }; // debug/verification handle
+window.__pf = { gameplay, bag, physics, scene, get cameraRig() { return cameraRig; } }; // debug/verification handle
 
 /* ---------- HUD wiring ---------- */
 hud.setBest(gameplay.best);

@@ -2,7 +2,7 @@
 // see assets/audio/CREDITS.md). Lazy init on first user gesture (iOS).
 const MEOWS = [
   'meow-a', 'meow-d', 'meow-f', 'meow-g', 'meow-short',
-  'meow-small', 'meow-high', 'meow-begging', // meow-food dropped: noisy source rec
+  'meow-small', 'meow-begging', // meow-high dropped: two-burst blip, not a meow
 ];
 const ALL = [...MEOWS, 'purr-loop'];
 
