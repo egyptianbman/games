@@ -1,0 +1,18 @@
+// SoundBlocks — audio engine degradation contract: createEngine must NEVER
+// throw, even with no WebAudio at all (Bun test env). It returns a silent
+// engine whose methods are no-ops. Regression guard: main.js awaits
+// createEngine at module top level — a throw there blanks the whole app.
+import { strict as assert } from 'node:assert';
+import { createEngine } from '../src/audio.js';
+
+const engine = await createEngine({ onProgress: () => {} });
+// Bun has no AudioContext → must degrade to silent, not throw.
+assert.equal(engine.silent, true, 'createEngine must degrade silently without WebAudio');
+await engine.ready; // resolves immediately when silent
+engine.ensureContext();
+engine.scheduleNote({ channel: 0, program: 0, pitch: 60, velocity: 100, startSec: 0, durationSec: 0.2 });
+engine.setTrackVolume(0, 0.5);
+engine.setMasterVolume(0.8);
+assert.equal(engine.now(), 0);
+engine.dispose();
+console.log('audio.test.js: OK (silent degradation without WebAudio)');

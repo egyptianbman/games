@@ -79,24 +79,39 @@ async function fetchSf3(onProgress) {
  * @returns {Promise<engine>}
  */
 export async function createEngine({ onProgress } = {}) {
-  const ctx = new AudioContext(); // never resumed here — see ensureContext()
-  // WorkletSynthesizer requires its processor registered in THIS context
-  // before the AudioWorkletNode is constructed. addModule works on a
-  // suspended context (module load needs no audio thread).
-  await ctx.audioWorklet.addModule(WORKLET_MODULE_URL);
-  const synth = new WorkletSynthesizer(ctx, {
-    eventsEnabled: false,
-    convolverMode: false,
-    decodedSampleBudget: DECODED_SAMPLE_BUDGET,
-  });
-  const masterGain = ctx.createGain();
-  synth.connect(masterGain);
-  masterGain.connect(ctx.destination);
+  // AudioWorklet can be missing (older Blink/WebView) or blocked. Then we
+  // return a SILENT engine: the app stays fully usable, scheduling is a
+  // no-op. Never throw — a boot failure here must not kill main.js's
+  // top-level await.
+  let ctx = null;
+  let synth = null;
+  let masterGain = null;
+  try {
+    ctx = new AudioContext(); // never resumed here — see ensureContext()
+    // WorkletSynthesizer requires its processor registered in THIS context
+    // before the AudioWorkletNode is constructed. addModule works on a
+    // suspended context (module load needs no audio thread).
+    await ctx.audioWorklet.addModule(WORKLET_MODULE_URL);
+    synth = new WorkletSynthesizer(ctx, {
+      eventsEnabled: false,
+      convolverMode: false,
+      decodedSampleBudget: DECODED_SAMPLE_BUDGET,
+    });
+    masterGain = ctx.createGain();
+    synth.connect(masterGain);
+    masterGain.connect(ctx.destination);
+  } catch (e) {
+    console.warn('[soundblocks] audio unavailable — running silent', e);
+    synth = null;
+    masterGain = null;
+  }
+  const silent = !synth;
 
   const lastProgram = new Map();  // channel → program last sent (dedupe)
   const trackVolumes = new Map(); // channel → desired 0..1 gain
 
   function applyTrackVolume(channel) {
+    if (silent) return;
     const v = trackVolumes.get(channel);
     const ch = synth.midiChannels[channel];
     // midiChannels entries are created asynchronously by the core's
@@ -106,7 +121,7 @@ export async function createEngine({ onProgress } = {}) {
     }
   }
 
-  const ready = (async () => {
+  const ready = silent ? Promise.resolve() : (async () => {
     const buffer = await fetchSf3(onProgress);
     if (onProgress) onProgress('decode', 0); // addSoundBank gives no decode progress
     await synth.soundBankManager.addSoundBank(buffer, 'main');
@@ -115,16 +130,17 @@ export async function createEngine({ onProgress } = {}) {
   ready.catch(() => {}); // unhandled-rejection guard; callers of createEngine still see it via engine.ready
 
   const engine = {
+    silent,
     ready,
 
     /** Idempotent; CALL FROM A USER GESTURE (iOS). Never awaited during init. */
     ensureContext() {
-      if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+      if (ctx && ctx.state === 'suspended') ctx.resume().catch(() => {});
     },
 
     /** ctx.currentTime — the timebase for scheduleNote startSec/durationSec. */
     now() {
-      return ctx.currentTime;
+      return ctx ? ctx.currentTime : 0;
     },
 
     /**
@@ -134,6 +150,7 @@ export async function createEngine({ onProgress } = {}) {
      * program sent on that channel.
      */
     scheduleNote({ channel, program, pitch, velocity, startSec, durationSec }) {
+      if (silent) return;
       const timeOpts = { time: startSec };
       if (program !== undefined && program !== null
           && lastProgram.get(channel) !== program) {
@@ -153,12 +170,12 @@ export async function createEngine({ onProgress } = {}) {
     },
 
     setMasterVolume(v) {
-      masterGain.gain.value = v;
+      if (masterGain) masterGain.gain.value = v;
     },
 
     dispose() {
-      try { synth.destroy(); } catch { /* already destroyed */ }
-      ctx.close().catch(() => {});
+      if (synth) { try { synth.destroy(); } catch { /* already destroyed */ } }
+      if (ctx) ctx.close().catch(() => {});
     },
   };
   return engine;

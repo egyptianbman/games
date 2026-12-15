@@ -1,0 +1,603 @@
+// SoundBlocks — app wiring: state machine, intent routing, transport glue,
+// autosave. Contracts: docs/specs/2026-12-15-soundblocks-plan.md §src/main.js.
+import {
+  createSong, createHistory, addTrack, updateTrack,
+  insertSegment, duplicateSegment, removeSegment, moveSegment,
+  setSegmentRepeat, setSegmentLoop, renameSegment, setSegmentMeasures,
+  setCell, scalePitches, MAX_TRACKS,
+} from './model.js';
+import {
+  saveAutosave, loadAutosave, saveSlot, loadSlot, deleteSlot,
+} from './storage.js';
+import { DEMOS, STYLES, surpriseSegment } from './presets.js';
+import { createEngine } from './audio.js';
+import { createTransport, channelFor } from './scheduler.js';
+import { createGrid } from './grid.js';
+import { createPopover } from './editor.js';
+import { createPalette } from './palette.js';
+import { createRail } from './rail.js';
+import { createShell } from './shell.js';
+import { importMidi, exportMidi, downloadMidi } from './midi.js';
+
+const $ = (id) => document.getElementById(id);
+
+// ---------- app shell (DOM built before audio boot) ----------
+const shell = createShell({ root: document.body });
+const grid = createGrid({ container: $('grid-container'), onIntent: handleGridIntent });
+const rail = createRail({ container: $('rail-container'), onIntent: handleRailIntent });
+const popover = createPopover({ container: $('popover-root') });
+const palette = createPalette({ container: $('palette-root') });
+
+// ---------- audio engine ----------
+// createEngine is ASYNC: it constructs the suspended AudioContext + worklet
+// and kicks off the font fetch. The await settles in milliseconds; the font
+// decode itself stays on engine.ready (see ensureAudioReady).
+let loadingVisible = false;
+let engine;
+try {
+  engine = await createEngine({
+    onProgress: (phase, frac) => {
+      if (loadingVisible) shell.loading.setProgress(frac, phase);
+    },
+  });
+} catch (e) {
+  // createEngine degrades to a silent engine internally and should never
+  // reject; this shim exists so audio can NEVER take down app boot.
+  console.warn('[soundblocks] engine boot failed — running silent', e);
+  engine = {
+    silent: true, ready: Promise.resolve(), ensureContext() {}, now: () => 0,
+    scheduleNote() {}, setTrackVolume() {}, setMasterVolume() {}, dispose() {},
+  };
+}
+if (engine.silent) {
+  shell.toast('Audio is not available in this browser — editing still works', 'warn');
+}
+let ready = false;
+let engineFailed = false;
+
+async function ensureAudioReady() {
+  if (ready) return true;
+  if (engineFailed) {
+    shell.toast('Sound engine failed to load — reload the page', 'error');
+    return false;
+  }
+  loadingVisible = true;
+  shell.loading.show();
+  try {
+    await engine.ready;
+    ready = true;
+    return true;
+  } catch {
+    engineFailed = true;
+    shell.toast('Could not load the sound font', 'error');
+    return false;
+  } finally {
+    loadingVisible = false;
+    shell.loading.hide();
+  }
+}
+
+// iOS unlock: resume the audio context on the first pointer anywhere.
+document.addEventListener('pointerdown', () => engine.ensureContext(), { capture: true });
+
+// ---------- app state ----------
+let history = createHistory(createSong());
+let activeSegId = history.song.activeSegmentId;
+let selection = null; // {trackId, index|null} | null — last tapped cell/row
+let zoom = 1; // 0 small · 1 medium · 2 big
+let surpriseIdx = 0;
+
+// Transport song source; demo previews swap it, the editor is the default.
+const editorSong = () => history.song;
+let songProvider = editorSong;
+let previewSong = null;
+
+const transport = createTransport({ getSong: () => songProvider(), engine });
+
+// ---------- render ----------
+function viewNow() {
+  return {
+    song: history.song,
+    activeSegmentId: activeSegId,
+    selection,
+    playhead: transport.isPlaying ? transport.position() : null,
+  };
+}
+
+let autosaveTimer = 0;
+function scheduleAutosave() {
+  clearTimeout(autosaveTimer);
+  autosaveTimer = setTimeout(() => saveAutosave(history.song), 1000);
+}
+
+function renderAll() {
+  const song = history.song;
+  if (!song.segments.some((s) => s.id === activeSegId)) {
+    activeSegId = song.segments.length ? song.segments[0].id : null;
+  }
+  grid.render(viewNow());
+  rail.render({ song, activeSegmentId: activeSegId });
+  shell.toolbar.setTempo(song.tempo);
+  shell.toolbar.setKeyScale({ key: song.key, scale: song.scale });
+  shell.toolbar.setUndoRedo({ canUndo: history.canUndo, canRedo: history.canRedo });
+  grid.setZoom(zoom);
+  scheduleAutosave();
+}
+
+function edit(fn) {
+  history.edit(fn);
+  renderAll();
+}
+
+// ---------- playhead loop (rAF; grid.render is incremental) ----------
+let rafId = 0;
+let lastIdx = -1;
+function playheadTick() {
+  if (!transport.isPlaying) {
+    rafId = 0;
+    shell.toolbar.setPlaying(false);
+    endPreview();
+    return;
+  }
+  const pos = transport.position();
+  grid.render({ song: history.song, activeSegmentId: activeSegId, selection, playhead: pos });
+  if (pos && pos.index !== lastIdx) {
+    lastIdx = pos.index;
+    grid.scrollToIndex(pos.index, { follow: true });
+  }
+  rafId = requestAnimationFrame(playheadTick);
+}
+function startPlayhead() {
+  if (rafId) return;
+  lastIdx = -1;
+  rafId = requestAnimationFrame(playheadTick);
+}
+function stopPlayhead() {
+  if (rafId) cancelAnimationFrame(rafId);
+  rafId = 0;
+}
+
+// ---------- audition (immediate feedback; no model change) ----------
+function audition(track, pitch, velocity, durSec) {
+  if (!ready || !track) return;
+  const song = songProvider();
+  const idx = song.tracks.indexOf(track);
+  if (idx === -1) return;
+  const step = 60 / (song.tempo || 120) / 2;
+  const melodic = track.sound.kind !== 'drum';
+  engine.scheduleNote({
+    channel: channelFor(idx, track),
+    program: melodic ? track.sound.program : undefined,
+    pitch,
+    velocity,
+    startSec: engine.now(),
+    durationSec: durSec ?? (melodic ? step * 0.9 : step),
+  });
+}
+
+function trackById(id) {
+  return history.song.tracks.find((t) => t.id === id) || null;
+}
+
+// ---------- grid intents ----------
+let popTarget = null; // {trackId, segId, index} for the open popover
+
+function handleGridIntent(it) {
+  const track = trackById(it.trackId);
+  switch (it.type) {
+    case 'cell-tap': {
+      if (!track) return;
+      const clip = track.clips[it.segId] || [];
+      if (clip[it.index]) return; // lit-cell taps arrive as cell-remove
+      edit((s) => setCell(s, it.trackId, it.segId, it.index, { pitch: track.pitchCursor, velocity: 100 }));
+      selection = { trackId: it.trackId, index: it.index };
+      grid.render(viewNow());
+      audition(track, track.pitchCursor, 100);
+      break;
+    }
+    case 'cell-remove': {
+      edit((s) => setCell(s, it.trackId, it.segId, it.index, null));
+      if (selection && selection.trackId === it.trackId && selection.index === it.index) selection = null;
+      break;
+    }
+    case 'cell-pitch': {
+      if (!track) return;
+      const velocity = track.clips[it.segId]?.[it.index]?.velocity ?? 100;
+      edit((s) => {
+        setCell(s, it.trackId, it.segId, it.index, { pitch: it.toPitch, velocity });
+        const t = s.tracks.find((x) => x.id === it.trackId);
+        if (t) t.pitchCursor = it.toPitch;
+      });
+      selection = { trackId: it.trackId, index: it.index };
+      grid.render(viewNow());
+      audition(track, it.toPitch, velocity);
+      break;
+    }
+    case 'cell-pitch-preview': {
+      if (!track) return;
+      audition(track, it.pitch, 100, 0.12); // short blip while dragging
+      break;
+    }
+    case 'cell-open': {
+      if (!track) return;
+      popTarget = { trackId: it.trackId, segId: it.segId, index: it.index };
+      selection = { trackId: it.trackId, index: it.index };
+      const cell = track.clips[it.segId]?.[it.index];
+      const drum = track.sound.kind === 'drum';
+      popover.open({
+        x: it.x ?? window.innerWidth / 2,
+        y: it.y ?? window.innerHeight / 2,
+        kind: drum ? 'drum' : 'melodic',
+        pitches: drum ? [] : scalePitches(history.song),
+        pitch: cell ? cell.pitch : track.pitchCursor,
+        velocity: cell ? cell.velocity : 100,
+      });
+      grid.render(viewNow());
+      break;
+    }
+    case 'track-header': {
+      if (!track) return;
+      selection = { trackId: it.trackId, index: null };
+      palette.open({
+        mode: 'sound',
+        current: track.sound.kind === 'drum'
+          ? { kind: 'drum', gmKey: track.sound.gmKey }
+          : { kind: 'melodic', program: track.sound.program },
+        onPick: ({ sound, name }) => edit((s) => updateTrack(s, it.trackId, name ? { sound, name } : { sound })),
+      });
+      grid.render(viewNow());
+      break;
+    }
+    case 'track-mute':
+      edit((s) => {
+        const t = s.tracks.find((x) => x.id === it.trackId);
+        if (t) t.mute = !t.mute;
+      });
+      break;
+    case 'track-solo':
+      edit((s) => {
+        const t = s.tracks.find((x) => x.id === it.trackId);
+        if (t) t.solo = !t.solo;
+      });
+      break;
+    default:
+      break;
+  }
+}
+
+// ---------- popover apply/trash ----------
+popover.onApply(({ pitch, velocity }) => {
+  if (!popTarget) return;
+  const { trackId, segId, index } = popTarget;
+  const track = trackById(trackId);
+  const p = pitch ?? (track ? track.pitchCursor : 60);
+  const v = velocity ?? 100;
+  edit((s) => {
+    setCell(s, trackId, segId, index, { pitch: p, velocity: v });
+    const t = s.tracks.find((x) => x.id === trackId);
+    if (t && t.sound.kind !== 'drum') t.pitchCursor = p;
+  });
+  selection = { trackId, index };
+  audition(track, p, v);
+  popover.close();
+});
+
+popover.onTrash(() => {
+  if (!popTarget) return;
+  const { trackId, segId, index } = popTarget;
+  edit((s) => setCell(s, trackId, segId, index, null));
+  if (selection && selection.trackId === trackId && selection.index === index) selection = null;
+  popover.close();
+});
+
+// ---------- rail intents ----------
+function handleRailIntent(it) {
+  switch (it.type) {
+    case 'jump':
+      activeSegId = it.segId;
+      selection = null;
+      renderAll();
+      break;
+    case 'reorder':
+      edit((s) => moveSegment(s, it.fromId, it.toIndex));
+      break;
+    case 'duplicate':
+      edit((s) => {
+        const seg = duplicateSegment(s, it.id);
+        if (seg) activeSegId = seg.id;
+      });
+      break;
+    case 'setRepeat':
+      edit((s) => setSegmentRepeat(s, it.id, it.n));
+      break;
+    case 'toggleLoop':
+      edit((s) => {
+        const seg = s.segments.find((x) => x.id === it.id);
+        setSegmentLoop(s, it.id, !(seg && seg.loop));
+      });
+      break;
+    case 'insert':
+      edit((s) => {
+        const seg = insertSegment(s, it.afterId ?? null);
+        activeSegId = seg.id;
+      });
+      break;
+    case 'remove':
+      edit((s) => removeSegment(s, it.id));
+      break;
+    case 'rename':
+      edit((s) => renameSegment(s, it.id, it.name));
+      break;
+    case 'setMeasures':
+      edit((s) => setSegmentMeasures(s, it.id, it.measures));
+      break;
+    default:
+      break;
+  }
+}
+
+// ---------- transport ----------
+async function togglePlay() {
+  if (transport.isPlaying) {
+    transport.stop();
+    stopPlayhead();
+    shell.toolbar.setPlaying(false);
+    return;
+  }
+  if (!(await ensureAudioReady())) return;
+  engine.ensureContext();
+  transport.play();
+  shell.toolbar.setPlaying(true);
+  startPlayhead();
+}
+
+function endPreview() {
+  if (songProvider !== editorSong) {
+    songProvider = editorSong;
+    previewSong = null;
+  }
+}
+
+function playDemo(demoId) {
+  const demo = DEMOS.find((d) => d.id === demoId);
+  if (!demo) return;
+  shell.demosPanel.close();
+  previewSong = demo.build();
+  songProvider = () => previewSong;
+  togglePlay(); // stays on the title screen until stopped
+}
+
+function remixDemo(demoId) {
+  const demo = DEMOS.find((d) => d.id === demoId);
+  if (!demo) return;
+  shell.demosPanel.close();
+  loadSong(demo.build());
+}
+
+function loadSong(song) {
+  history = createHistory(song);
+  activeSegId = song.activeSegmentId;
+  selection = null;
+  popTarget = null;
+  shell.hideTitle();
+  renderAll();
+}
+
+// ---------- toolbar ----------
+const tb = shell.toolbar;
+tb.onTogglePlay(() => togglePlay());
+tb.onTempo((n) => edit((s) => { s.tempo = n; }));
+tb.onKeyScale(() => {
+  palette.open({
+    mode: 'key',
+    current: { key: history.song.key, scale: history.song.scale },
+    onPick: ({ key, scale }) => edit((s) => { s.key = key; s.scale = scale; }),
+  });
+});
+tb.onSurprise(() => {
+  if (!activeSegId) return;
+  const style = STYLES[surpriseIdx % STYLES.length];
+  surpriseIdx += 1;
+  edit((s) => surpriseSegment(s, activeSegId, style, (Date.now() >>> 0) || 1));
+  shell.toast(`🎲 Surprise segment — ${style}`, 'info');
+});
+tb.onUndo(() => {
+  if (history.undo()) {
+    selection = null;
+    popTarget = null;
+    renderAll();
+  }
+});
+tb.onRedo(() => {
+  if (history.redo()) {
+    selection = null;
+    popTarget = null;
+    renderAll();
+  }
+});
+tb.onAddTrack(() => {
+  if (history.song.tracks.length >= MAX_TRACKS) {
+    shell.toast(`Track limit reached (${MAX_TRACKS})`, 'warn');
+    return;
+  }
+  palette.open({
+    mode: 'track',
+    onPick: ({ sound, name }) => {
+      try {
+        edit((s) => {
+          const t = addTrack(s, sound);
+          if (name) updateTrack(s, t.id, { name });
+        });
+      } catch {
+        shell.toast(`Track limit reached (${MAX_TRACKS})`, 'warn');
+      }
+    },
+  });
+});
+tb.onExport(() => {
+  const { bytes, warnings } = exportMidi(history.song);
+  warnings.forEach((w) => shell.toast(w, 'warn'));
+  const base = history.song.title.replace(/[^\w-]+/g, '-').replace(/^-+|-+$/g, '') || 'soundblocks';
+  downloadMidi(bytes, `${base}.mid`);
+  shell.toast('MIDI exported', 'info');
+});
+tb.onImport(() => pickMidi());
+tb.onZoom((delta) => {
+  zoom = Math.max(0, Math.min(2, zoom + delta));
+  grid.setZoom(zoom);
+  tb.setZoom(zoom);
+});
+tb.onHome(() => {
+  if (transport.isPlaying) {
+    transport.stop();
+    stopPlayhead();
+    shell.toolbar.setPlaying(false);
+    endPreview();
+  }
+  palette.close();
+  popover.close();
+  shell.showTitle();
+});
+tb.setZoom(zoom);
+
+// ---------- MIDI import ----------
+function pickMidi() {
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = '.mid,.midi,audio/midi,audio/x-midi';
+  input.style.display = 'none';
+  document.body.appendChild(input);
+  input.addEventListener('change', async () => {
+    const file = input.files && input.files[0];
+    input.remove();
+    if (!file) return;
+    try {
+      const buf = await file.arrayBuffer();
+      const { song: imported, report } = await importMidi(buf);
+      (report.warnings || []).forEach((w) => shell.toast(w, 'warn'));
+      if (report.truncated) shell.toast(`Too many rows — kept the first ${MAX_TRACKS}`, 'warn');
+      // Replace through history so Ctrl+Z restores the previous song.
+      edit((s) => Object.assign(s, imported));
+      activeSegId = history.song.activeSegmentId;
+      selection = null;
+      popTarget = null;
+      shell.hideTitle();
+      renderAll();
+      shell.toast('MIDI imported — press Ctrl+Z to undo', 'info');
+    } catch (e) {
+      shell.toast(e.message || 'Could not read that MIDI file', 'error');
+    }
+  });
+  input.click();
+}
+
+// ---------- title screen ----------
+shell.titleButtons.onNew(() => loadSong(createSong()));
+shell.titleButtons.onContinue(() => {
+  const song = loadAutosave();
+  if (!song) {
+    shell.toast('Nothing saved yet — press New to start', 'info');
+    return;
+  }
+  loadSong(song);
+});
+shell.titleButtons.onDemos(() => shell.demosPanel.open(DEMOS, playDemo, remixDemo));
+shell.titleButtons.onImport(() => pickMidi());
+shell.titleButtons.onSlot((action, n) => {
+  if (action === 'save') {
+    saveSlot(n, history.song);
+    shell.toast(`Saved to slot ${n}`, 'info');
+  } else if (action === 'load') {
+    const song = loadSlot(n);
+    if (!song) {
+      shell.toast(`Slot ${n} is empty`, 'warn');
+      return;
+    }
+    loadSong(song);
+    shell.toast(`Loaded slot ${n}`, 'info');
+  } else if (action === 'delete') {
+    deleteSlot(n);
+    shell.toast(`Deleted slot ${n}`, 'info');
+  }
+});
+
+// ---------- keyboard ----------
+document.addEventListener('keydown', (e) => {
+  const t = e.target;
+  const typing = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable);
+  if (typing) return;
+
+  if (e.code === 'Space') {
+    e.preventDefault();
+    togglePlay();
+    return;
+  }
+  const mod = e.ctrlKey || e.metaKey;
+  if (mod && (e.key === 'z' || e.key === 'Z')) {
+    e.preventDefault();
+    if (e.shiftKey) {
+      if (history.redo()) { selection = null; renderAll(); }
+    } else if (history.undo()) {
+      selection = null; renderAll();
+    }
+    return;
+  }
+  if (mod && (e.key === 'y' || e.key === 'Y')) {
+    e.preventDefault();
+    if (history.redo()) { selection = null; renderAll(); }
+    return;
+  }
+  if (e.key === 'Delete' || e.key === 'Backspace') {
+    if (selection && selection.index != null) {
+      e.preventDefault();
+      edit((s) => setCell(s, selection.trackId, activeSegId, selection.index, null));
+    }
+    return;
+  }
+  if (e.key.startsWith('Arrow') && selection) {
+    e.preventDefault();
+    moveCursor(e.key);
+  }
+});
+
+function moveCursor(key) {
+  const song = history.song;
+  const seg = song.segments.find((s) => s.id === activeSegId);
+  if (!seg) return;
+  const steps = seg.measures * 8;
+  let { trackId, index } = selection;
+  let row = song.tracks.findIndex((t) => t.id === trackId);
+  if (row === -1) {
+    row = 0;
+    trackId = song.tracks[0]?.id;
+    index = 0;
+  }
+  if (!trackId) return;
+  if (index == null) index = 0;
+  if (key === 'ArrowLeft') index = Math.max(0, index - 1);
+  else if (key === 'ArrowRight') index = Math.min(steps - 1, index + 1);
+  else if (key === 'ArrowUp') row = Math.max(0, row - 1);
+  else if (key === 'ArrowDown') row = Math.min(song.tracks.length - 1, row + 1);
+  const track = song.tracks[row];
+  selection = { trackId: track.id, index };
+  grid.render(viewNow());
+  grid.scrollToIndex(index, { follow: false });
+}
+
+// ---------- boot ----------
+shell.showTitle();
+renderAll();
+
+// ---------- debug handle (house convention; headless verification) ----------
+window.__sb = {
+  get song() { return history.song; },
+  get selection() { return selection; },
+  get activeSegId() { return activeSegId; },
+  get zoom() { return zoom; },
+  get isPlaying() { return transport.isPlaying; },
+  get ready() { return ready; },
+  transport, engine, grid, rail, shell, popover, palette,
+  renderAll, edit, loadSong, togglePlay,
+  addTrack, updateTrack, setCell,
+  exportMidi, importMidi, DEMOS,
+};

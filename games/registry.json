@@ -26,6 +26,15 @@
       "tags": ["casual", "3d", "cats", "stacking"],
       "cover": "assets/img/covers/purrfect-stack.jpg",
       "url": "games/purrfect-stack/index.html"
+    },
+    {
+      "slug": "soundblocks",
+      "title": "SoundBlocks",
+      "creator": "Baba",
+      "description": "Tap glowing blocks to build your own beat. Layer drums and melodies into looping segments, roll the dice for surprise ideas, then export your song as MIDI.",
+      "tags": ["music", "creative", "2d", "all-ages"],
+      "cover": "assets/img/covers/soundblocks.jpg",
+      "url": "games/soundblocks/index.html"
     }
   ]
 }

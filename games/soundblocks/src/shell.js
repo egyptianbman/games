@@ -54,7 +54,7 @@ export function createShell({ root = document.body } = {}) {
   const newBtn = btn('🆕 New', 'New song', 'sb-btn primary', () => cb.new && cb.new());
   const contBtn = btn('▶️ Continue', 'Continue last song', 'sb-btn', () => cb.continue && cb.continue());
   const demosBtn = btn('🎧 Demos', 'Demo songs', 'sb-btn', () => {
-    demosPanel.close();
+    closeDemos();
     cb.demos && cb.demos();
   });
   const importBtn = btn('⤓ Import MIDI', 'Import MIDI file', 'sb-btn', () => cb.import && cb.import());
