@@ -1,0 +1,165 @@
+// SoundBlocks — SpessaSynth engine wrapper.
+//
+// ── SYNTHESIZER DECISION (pinned 2026-12-15, verified against vendored dist
+//    AND a headless-WebKit boot check) ──
+// CHOICE: WorkletSynthesizer (lib/index.d.ts:2000, lib/index.js:3466).
+// WHY: its AudioWorklet processor is the vendored
+// `lib/spessasynth_processor.min.js` (registers "spessasynth-worklet-processor",
+// the exact name WorkletSynthesizer requests) — one static same-origin file,
+// no build step. WorkerSynthesizer was ruled out: it needs a Worker script
+// (no worker.js ships in the dist; lib/index.js has no `new Worker(`); the
+// Blob-inlined worklet (getPlaybackWorkletURL, lib/index.js:2568) is only its
+// plumbing — the processor-side core (WorkerSynthesizerCore) would still have
+// to live in a hand-vendored worker file. WorkletSynthesizer = one addModule
+// + one constructor call.
+// EXACT CONSTRUCTION (verified):
+//
+//   const ctx = new AudioContext();               // created here; resumed ONLY
+//                                                 // in a user gesture (iOS)
+//   await ctx.audioWorklet.addModule(
+//     new URL('../vendor/spessasynth/lib/spessasynth_processor.min.js', import.meta.url));
+//   const synth = new WorkletSynthesizer(ctx, {
+//     eventsEnabled: false,                        // no SynthEventHandler consumers
+//     convolverMode: false,
+//     decodedSampleBudget: 96 * 1024 * 1024,       // iPad RAM knob (see below)
+//   });
+//   synth.connect(masterGain); masterGain.connect(ctx.destination);
+//   await synth.soundBankManager.addSoundBank(sf3Buffer, 'main');
+//
+// decodedSampleBudget = 96 MB: SynthConfig's LRU ceiling on decoded PCM bytes
+// (lib/index.d.ts:276-285; default Infinity keeps everything). The full sf3
+// decodes to several hundred MB of PCM — on an iPad that's the difference
+// between fits and jetsam. Beyond the budget, least-recently-played samples are
+// evicted and re-decoded on demand (Vorbis decode is fast enough for 8th-note
+// step sequencer material). ~96 MB is the plan's suggested mid-point (64–128);
+// tune on device per API-NOTES.
+//
+// TIMING: SpessaSynth natively delivers events at future SynthMethodOptions.time
+// (sample-accurate, worklet clock = ctx.currentTime timebase). NO polling
+// fallback needed — scheduler.js hands future startSec straight through.
+//
+// REVERB: skipped this pass. SpessaSynth has built-in GS reverb (controller-
+// driven), but exposing "master wet ~0.25" needs controller wiring we don't
+// consume yet; plan explicitly allows skipping (noted for CREDITS/plan).
+//
+// iOS: the AudioContext is created suspended; the worklet cannot process while
+// suspended, so `ready` may only resolve after the first user gesture calls
+// ensureContext(). main.js calls ensureContext() on first gesture anywhere.
+
+import { WorkletSynthesizer } from '../vendor/spessasynth/lib/index.js';
+
+const SF3_URL = new URL('../vendor/spessasynth/MuseScore_General.sf3', import.meta.url);
+const WORKLET_MODULE_URL = new URL('../vendor/spessasynth/lib/spessasynth_processor.min.js', import.meta.url);
+const DECODED_SAMPLE_BUDGET = 96 * 1024 * 1024;
+
+async function fetchSf3(onProgress) {
+  const res = await fetch(SF3_URL);
+  if (!res.ok) throw new Error(`font fetch failed: HTTP ${res.status}`);
+  const total = Number(res.headers.get('content-length')) || 0;
+  const reader = res.body.getReader();
+  const chunks = [];
+  let received = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    received += value.length;
+    if (total > 0 && onProgress) onProgress('download', received / total);
+  }
+  const buf = new Uint8Array(received);
+  let off = 0;
+  for (const c of chunks) { buf.set(c, off); off += c.length; }
+  return buf.buffer;
+}
+
+/**
+ * Create the audio engine. Fetches the sound font with progress, boots the
+ * synth, and resolves immediately — `ready` resolves once the bank is decoded.
+ * @param {{ onProgress?: (phase: 'download'|'decode'|'ready', frac: number) => void }} opts
+ * @returns {Promise<engine>}
+ */
+export async function createEngine({ onProgress } = {}) {
+  const ctx = new AudioContext(); // never resumed here — see ensureContext()
+  // WorkletSynthesizer requires its processor registered in THIS context
+  // before the AudioWorkletNode is constructed. addModule works on a
+  // suspended context (module load needs no audio thread).
+  await ctx.audioWorklet.addModule(WORKLET_MODULE_URL);
+  const synth = new WorkletSynthesizer(ctx, {
+    eventsEnabled: false,
+    convolverMode: false,
+    decodedSampleBudget: DECODED_SAMPLE_BUDGET,
+  });
+  const masterGain = ctx.createGain();
+  synth.connect(masterGain);
+  masterGain.connect(ctx.destination);
+
+  const lastProgram = new Map();  // channel → program last sent (dedupe)
+  const trackVolumes = new Map(); // channel → desired 0..1 gain
+
+  function applyTrackVolume(channel) {
+    const v = trackVolumes.get(channel);
+    const ch = synth.midiChannels[channel];
+    // midiChannels entries are created asynchronously by the core's
+    // "channelAdded" event; re-apply from scheduleNote once the channel exists.
+    if (v !== undefined && ch && ch.systemParameters.gain !== v) {
+      ch.setSystemParameter('gain', v);
+    }
+  }
+
+  const ready = (async () => {
+    const buffer = await fetchSf3(onProgress);
+    if (onProgress) onProgress('decode', 0); // addSoundBank gives no decode progress
+    await synth.soundBankManager.addSoundBank(buffer, 'main');
+    if (onProgress) onProgress('ready', 1);
+  })();
+  ready.catch(() => {}); // unhandled-rejection guard; callers of createEngine still see it via engine.ready
+
+  const engine = {
+    ready,
+
+    /** Idempotent; CALL FROM A USER GESTURE (iOS). Never awaited during init. */
+    ensureContext() {
+      if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+    },
+
+    /** ctx.currentTime — the timebase for scheduleNote startSec/durationSec. */
+    now() {
+      return ctx.currentTime;
+    },
+
+    /**
+     * Schedule a note (and optional program change) at future engine time.
+     * pitch/velocity omitted → control-only event (program change only).
+     * program is deduped per channel: sent only when it differs from the last
+     * program sent on that channel.
+     */
+    scheduleNote({ channel, program, pitch, velocity, startSec, durationSec }) {
+      const timeOpts = { time: startSec };
+      if (program !== undefined && program !== null
+          && lastProgram.get(channel) !== program) {
+        lastProgram.set(channel, program);
+        synth.programChange(channel, program, timeOpts);
+      }
+      if (pitch === undefined || pitch === null) return;
+      synth.noteOn(channel, pitch, velocity, timeOpts);
+      synth.noteOff(channel, pitch, { time: startSec + durationSec });
+      applyTrackVolume(channel);
+    },
+
+    /** 0..1 channel gain (applied when the channel exists; sticky until then). */
+    setTrackVolume(channel, v) {
+      trackVolumes.set(channel, v);
+      applyTrackVolume(channel);
+    },
+
+    setMasterVolume(v) {
+      masterGain.gain.value = v;
+    },
+
+    dispose() {
+      try { synth.destroy(); } catch { /* already destroyed */ }
+      ctx.close().catch(() => {});
+    },
+  };
+  return engine;
+}
