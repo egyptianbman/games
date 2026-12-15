@@ -1,0 +1,257 @@
+// SoundBlocks — modal palette. Three modes:
+//   'sound' → tabs 🥁 Drum Kit (12 pieces) | 🎼 Instruments (128 GM grouped
+//             by family, filter input) + optional track-name field →
+//             onPick({ sound, name? })
+//   'key'   → 12 key buttons × 5 scale buttons → onPick({ key, scale })
+//   'track' → same UI as 'sound' incl. name field (add-track flow)
+// current = { kind, program|gmKey } highlights the selection.
+// Styling lives in styles/grid.css (.sb-pal*).
+
+import { GM_PROGRAMS, DRUM_PIECES, KEY_NAMES } from './gm-data.js';
+
+const FAMILIES = [
+  ['keys', '🎹 Keys'], ['guitar', '🎸 Guitar'], ['bass', '🎸 Bass'],
+  ['strings', '🎻 Strings'], ['ensemble', '🎤 Ensemble'], ['brass', '🎺 Brass'],
+  ['reed', '🎷 Reed'], ['pipe', '🪈 Pipe'], ['synth', '🎛 Synth'],
+  ['ethnic', '🪕 Ethnic'], ['percussive', '🪘 Percussive'], ['effects', '💨 Effects'],
+];
+
+const SCALES = ['major', 'minor', 'pentatonic', 'blues', 'chromatic'];
+
+export function createPalette({ container }) {
+  const modal = document.createElement('div');
+  modal.className = 'sb-pal';
+  modal.hidden = true;
+  modal.setAttribute('role', 'dialog');
+  modal.setAttribute('aria-modal', 'true');
+  container.append(modal);
+
+  const card = document.createElement('div');
+  card.className = 'sb-pal-card';
+  modal.append(card);
+
+  let opts = null; // current open() options
+  let mode = 'sound';
+  let escHandler = null;
+
+  function close() {
+    modal.hidden = true;
+    if (escHandler) {
+      document.removeEventListener('keydown', escHandler);
+      escHandler = null;
+    }
+    if (opts && opts.onCancel) opts.onCancel();
+    opts = null;
+  }
+
+  function pick(payload) {
+    const cb = opts && opts.onPick;
+    modal.hidden = true;
+    if (escHandler) {
+      document.removeEventListener('keydown', escHandler);
+      escHandler = null;
+    }
+    opts = null;
+    if (cb) cb(payload);
+  }
+
+  // { sound, name? } — name omitted when the field is empty
+  function soundPick(sound, name) {
+    const nm = name && name.trim();
+    pick(nm ? { sound, name: nm } : { sound });
+  }
+
+  // ---------- sound / track mode ----------
+
+  function buildSound() {
+    const current = (opts && opts.current) || {};
+    const showName = mode === 'track';
+    let tab = current.kind === 'drum' ? 'drum' : 'gm';
+
+    const head = document.createElement('div');
+    head.className = 'sb-pal-head';
+    const title = document.createElement('h2');
+    title.textContent = showName ? 'Add track' : 'Choose sound';
+    head.append(title);
+
+    const tabs = document.createElement('div');
+    tabs.className = 'sb-pal-tabs';
+    tabs.setAttribute('role', 'tablist');
+    const tabDrum = document.createElement('button');
+    tabDrum.type = 'button';
+    tabDrum.className = 'sb-pal-tab';
+    tabDrum.textContent = '🥁 Drum Kit';
+    tabDrum.setAttribute('role', 'tab');
+    const tabGm = document.createElement('button');
+    tabGm.type = 'button';
+    tabGm.className = 'sb-pal-tab';
+    tabGm.textContent = '🎼 Instruments';
+    tabGm.setAttribute('role', 'tab');
+    tabs.append(tabDrum, tabGm);
+
+    let nameInput = null;
+    if (showName) {
+      nameInput = document.createElement('input');
+      nameInput.type = 'text';
+      nameInput.className = 'sb-pal-name';
+      nameInput.placeholder = 'Track name (optional)';
+      nameInput.setAttribute('aria-label', 'Track name');
+    }
+
+    const filter = document.createElement('input');
+    filter.type = 'search';
+    filter.className = 'sb-pal-filter';
+    filter.placeholder = 'Filter…';
+    filter.setAttribute('aria-label', 'Filter instruments');
+
+    const list = document.createElement('div');
+    list.className = 'sb-pal-list';
+
+    function renderTab() {
+      tabDrum.classList.toggle('on', tab === 'drum');
+      tabGm.classList.toggle('on', tab === 'gm');
+      tabDrum.setAttribute('aria-selected', String(tab === 'drum'));
+      tabGm.setAttribute('aria-selected', String(tab === 'gm'));
+      filter.hidden = tab !== 'gm';
+      const q = filter.value.trim().toLowerCase();
+      list.textContent = '';
+
+      if (tab === 'drum') {
+        for (const piece of DRUM_PIECES) {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'sb-pal-item';
+          b.textContent = `${piece.emoji} ${piece.name}`;
+          if (current.kind === 'drum' && current.gmKey === piece.gmKey) b.classList.add('on');
+          b.addEventListener('click', () => {
+            soundPick({ kind: 'drum', gmKey: piece.gmKey },
+              nameInput && nameInput.value);
+          });
+          list.append(b);
+        }
+        return;
+      }
+
+      const matches = GM_PROGRAMS.filter((p) => !q || p.name.toLowerCase().includes(q));
+      let lastFamily = null;
+      for (const p of matches) {
+        if (!q && p.family !== lastFamily) {
+          lastFamily = p.family;
+          const fam = FAMILIES.find((f) => f[0] === p.family);
+          const h = document.createElement('div');
+          h.className = 'sb-pal-family';
+          h.textContent = fam ? fam[1] : p.family;
+          list.append(h);
+        }
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'sb-pal-item';
+        b.textContent = `${p.emoji} ${p.name}`;
+        if (current.kind !== 'drum' && current.program === p.program) b.classList.add('on');
+        b.addEventListener('click', () => {
+          soundPick({ kind: 'gm', program: p.program },
+            nameInput && nameInput.value);
+        });
+        list.append(b);
+      }
+      if (!matches.length) {
+        const none = document.createElement('div');
+        none.className = 'sb-pal-none';
+        none.textContent = 'No matches';
+        list.append(none);
+      }
+    }
+
+    tabDrum.addEventListener('click', () => { tab = 'drum'; renderTab(); });
+    tabGm.addEventListener('click', () => { tab = 'gm'; renderTab(); });
+    filter.addEventListener('input', renderTab);
+
+    card.append(head, tabs);
+    if (nameInput) card.append(nameInput);
+    card.append(filter, list);
+    renderTab();
+  }
+
+  // ---------- key mode ----------
+
+  function buildKey() {
+    const current = (opts && opts.current) || {};
+    const title = document.createElement('h2');
+    title.className = 'sb-pal-title';
+    title.textContent = 'Key & scale';
+    card.append(title);
+
+    const keys = document.createElement('div');
+    keys.className = 'sb-pal-keys';
+    const scales = document.createElement('div');
+    scales.className = 'sb-pal-scales';
+    let chosenKey = Number.isInteger(current.key) ? current.key : 0;
+    let chosenScale = SCALES.includes(current.scale) ? current.scale : 'major';
+
+    function refresh() {
+      keys.querySelectorAll('.sb-pal-key').forEach((b, i) => {
+        b.classList.toggle('on', i === chosenKey);
+      });
+      scales.querySelectorAll('.sb-pal-scale').forEach((b) => {
+        b.classList.toggle('on', b.dataset.scale === chosenScale);
+      });
+    }
+
+    KEY_NAMES.forEach((name, i) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'sb-pal-key';
+      b.textContent = name;
+      b.addEventListener('click', () => { chosenKey = i; refresh(); });
+      keys.append(b);
+    });
+    for (const s of SCALES) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'sb-pal-scale';
+      b.dataset.scale = s;
+      b.textContent = s;
+      b.addEventListener('click', () => { chosenScale = s; refresh(); });
+      scales.append(b);
+    }
+
+    const apply = document.createElement('button');
+    apply.type = 'button';
+    apply.className = 'sb-pal-apply';
+    apply.textContent = 'Apply';
+    apply.addEventListener('click', () => pick({ key: chosenKey, scale: chosenScale }));
+
+    card.append(keys, scales, apply);
+    refresh();
+  }
+
+  // ---------- open ----------
+
+  function open(o) {
+    opts = o;
+    mode = o.mode === 'key' ? 'key' : o.mode === 'track' ? 'track' : 'sound';
+    modal.hidden = false;
+    card.textContent = '';
+    if (mode === 'key') buildKey(); else buildSound();
+    escHandler = (e) => { if (e.key === 'Escape') close(); };
+    document.addEventListener('keydown', escHandler);
+    // anchor near the toolbar button when given
+    if (o.anchorEl) {
+      const r = o.anchorEl.getBoundingClientRect();
+      card.style.transform = 'none';
+      card.style.top = `${Math.max(8, r.bottom + 8)}px`;
+      card.style.left = `${Math.max(8, Math.min(r.left, (window.innerWidth || 800) - 340))}px`;
+    }
+  }
+
+  modal.addEventListener('pointerdown', (e) => {
+    if (e.target === modal) close();
+  });
+
+  function destroy() {
+    if (escHandler) document.removeEventListener('keydown', escHandler);
+    modal.remove();
+  }
+
+  return { open, close, destroy };
+}

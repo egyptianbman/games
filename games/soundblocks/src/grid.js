@@ -1,0 +1,410 @@
+// SoundBlocks — step-grid view. Renders ONLY the active segment.
+// Markup owned by grid.js (container starts empty). Emits intents:
+//   cell-tap | cell-remove | cell-open | cell-pitch | cell-pitch-preview
+//   track-header | track-mute | track-solo
+// Pure helpers (noteName, scalePitches, dragPitchFrom) and the gesture engine
+// are exported for headless tests; the DOM wiring is a thin layer on top.
+
+import { GM_PROGRAMS, DRUM_PIECES } from './gm-data.js';
+
+export const STEPS_PER_MEASURE = 8;
+export const ZOOM_SIZES = [20, 32, 48]; // 0 small · 1 medium (big) · 2 big
+const DRAG_PX = 8; // vertical travel before a pitch drag starts
+const GRACE_MS = 300; // second tap within this window opens the popover
+const HEAD_W = 176; // sticky row-header width (kept in sync with grid.css)
+const PAD = 12;
+const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const isMelodic = (track) => track.sound.kind !== 'drum';
+
+// ---------- pure helpers ----------
+
+export function noteName(pitch) {
+  return `${NOTE_NAMES[((pitch % 12) + 12) % 12]}${Math.floor(pitch / 12) - 1}`;
+}
+
+export function scalePitches(key, scaleName) {
+  const steps = {
+    major: [0, 2, 4, 5, 7, 9, 11], minor: [0, 2, 3, 5, 7, 8, 10],
+    pentatonic: [0, 2, 4, 7, 9], blues: [0, 3, 5, 6, 7, 10],
+    chromatic: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+  }[scaleName] || [0, 2, 4, 5, 7, 9, 11];
+  const out = [];
+  for (let p = 0; p <= 127; p += 1) {
+    if (steps.includes(((p - key) % 12 + 12) % 12)) out.push(p);
+  }
+  return out;
+}
+
+export function nearestScalePitch(pitches, target) {
+  let best = pitches[0];
+  for (const p of pitches) {
+    if (Math.abs(p - target) < Math.abs(best - target)) best = p;
+  }
+  return best;
+}
+
+// Pitch after dragging `dy` px vertically (up = pitch up) from `startPitch`.
+// One scale step per `cellSize` px. Returns startPitch when no step crossed.
+export function dragPitchFrom(startPitch, dy, { cellSize, scalePitches: sp }) {
+  if (!sp.length || cellSize <= 0) return startPitch;
+  let i = sp.indexOf(startPitch);
+  if (i === -1) {
+    i = sp.reduce((best, p, idx) =>
+      (Math.abs(p - startPitch) < Math.abs(sp[best] - startPitch) ? idx : best), 0);
+  }
+  const steps = Math.floor(-dy / cellSize);
+  return sp[clamp(i + steps, 0, sp.length - 1)];
+}
+
+// ---------- gesture engine (pure; timers injected for tests) ----------
+// Pointer-level tap/drag conflict resolution per plan:
+//  - tap empty cell  → cell-tap immediately (on pointerup)
+//  - tap lit cell    → 300 ms grace → cell-remove; a second tap within the
+//                      grace window → cell-open (canceling the remove)
+//  - vertical drag ≥ DRAG_PX on a lit melodic cell → cancel grace, start
+//                      pitch drag: cell-pitch-preview per scale-step change,
+//                      ONE cell-pitch {fromPitch, toPitch} on release
+//  - any other drag pans the scroll container (no intent)
+
+export function createGestureEngine(opts) {
+  const {
+    cellSize = () => 32, scalePitches: sp = () => [],
+    emit, setTimer, clearTimer, onPan = () => {},
+  } = opts;
+  let press = null;
+  let grace = null; // { trackId, index, segId, timer }
+
+  function cancelGrace() {
+    if (grace) { clearTimer(grace.timer); grace = null; }
+  }
+
+  return {
+    pointerDown(e, { trackId, segId, index, cell, melodic }) {
+      press = {
+        trackId, segId, index, cell, melodic,
+        x: e.clientX, y: e.clientY,
+        dragging: false, fromPitch: cell ? cell.pitch : null,
+        curPitch: cell ? cell.pitch : null, moved: false,
+      };
+      const t = e.target;
+      if (t && t.setPointerCapture && e.pointerId != null) {
+        try { t.setPointerCapture(e.pointerId); } catch { /* synthetic events */ }
+      }
+    },
+    pointerMove(e) {
+      if (!press) return;
+      const dx = e.clientX - press.x;
+      const dy = e.clientY - press.y;
+      if (!press.dragging && Math.abs(dx) < DRAG_PX && Math.abs(dy) < DRAG_PX) return;
+      press.moved = true;
+      if (!press.dragging && press.melodic && press.cell && Math.abs(dy) >= DRAG_PX) {
+        press.dragging = true;
+        cancelGrace(); // a drag cancels any pending tap grace
+      }
+      if (press.dragging) {
+        const next = dragPitchFrom(press.fromPitch, dy, {
+          cellSize: cellSize(), scalePitches: sp(),
+        });
+        if (next !== press.curPitch) {
+          press.curPitch = next;
+          emit({ type: 'cell-pitch-preview', trackId: press.trackId, segId: press.segId,
+            index: press.index, pitch: next });
+        }
+      } else {
+        onPan(dx, dy);
+        press.x = e.clientX;
+        press.y = e.clientY;
+      }
+    },
+    pointerUp(e) {
+      if (!press) return;
+      const p = press;
+      press = null;
+      if (p.dragging) {
+        if (p.curPitch !== p.fromPitch) {
+          emit({ type: 'cell-pitch', trackId: p.trackId, segId: p.segId, index: p.index,
+            fromPitch: p.fromPitch, toPitch: p.curPitch });
+        }
+        return;
+      }
+      if (p.moved) return; // pan or micro-jitter, not a tap
+      const dx = e.clientX - p.x;
+      const dy = e.clientY - p.y;
+      if (Math.abs(dx) >= DRAG_PX || Math.abs(dy) >= DRAG_PX) return;
+      if (!p.cell) {
+        emit({ type: 'cell-tap', trackId: p.trackId, segId: p.segId, index: p.index });
+        return;
+      }
+      // lit cell tap
+      if (grace && grace.trackId === p.trackId && grace.index === p.index) {
+        cancelGrace();
+        emit({ type: 'cell-open', trackId: p.trackId, segId: p.segId, index: p.index });
+        return;
+      }
+      cancelGrace();
+      grace = {
+        trackId: p.trackId, index: p.index, segId: p.segId,
+        timer: setTimer(() => {
+          grace = null;
+          emit({ type: 'cell-remove', trackId: p.trackId, segId: p.segId, index: p.index });
+        }, GRACE_MS),
+      };
+    },
+    pointerCancel() { press = null; },
+    cancelGrace,
+  };
+}
+
+// ---------- DOM view ----------
+
+export function createGrid({ container, onIntent }) {
+  let zoom = 1;
+  let view = null; // { song, activeSegmentId, selection, playhead }
+  let structKey = '';
+  let scaleP = [];
+  let gestures = null;
+  let cellEls = []; // per track: array of cell elements
+  let headEls = []; // per track: row-header element
+
+  function trackEmoji(track) {
+    if (track.sound.kind === 'drum') {
+      const piece = DRUM_PIECES.find((d) => d.gmKey === track.sound.gmKey);
+      return piece ? piece.emoji : '🥁';
+    }
+    const p = GM_PROGRAMS[clamp(Math.round(track.sound.program), 0, 127)];
+    return p ? p.emoji : '🎵';
+  }
+
+  function bindCellEvents(cellsEl, track, segId) {
+    cellsEl.addEventListener('pointerdown', (e) => {
+      const c = e.target.closest('.sb-cell');
+      if (!c) return;
+      e.preventDefault();
+      const index = Number(c.dataset.i);
+      const clip = track.clips[segId];
+      gestures.pointerDown(e, {
+        trackId: track.id, segId, index,
+        cell: clip ? clip[index] : null,
+        melodic: isMelodic(track),
+      });
+    });
+    cellsEl.addEventListener('pointermove', (e) => gestures.pointerMove(e));
+    cellsEl.addEventListener('pointerup', (e) => gestures.pointerUp(e));
+    cellsEl.addEventListener('pointercancel', () => gestures.pointerCancel());
+  }
+
+  function build() {
+    const { song, activeSegmentId } = view;
+    const seg = song.segments.find((s) => s.id === activeSegmentId) || song.segments[0];
+    const steps = seg.measures * STEPS_PER_MEASURE;
+    const size = ZOOM_SIZES[zoom];
+
+    container.textContent = '';
+    container.classList.add('sb-grid');
+    container.style.setProperty('--cell-size', `${size}px`);
+    container.style.setProperty('--head-w', `${HEAD_W}px`);
+
+    const scroll = document.createElement('div');
+    scroll.className = 'sb-scroll';
+
+    // measure/beat header row (sticky top)
+    const head = document.createElement('div');
+    head.className = 'sb-headrow';
+    const corner = document.createElement('div');
+    corner.className = 'sb-headcorner';
+    head.append(corner);
+    const headCells = [];
+    for (let i = 0; i < steps; i += 1) {
+      const c = document.createElement('div');
+      c.className = 'sb-headcell';
+      const step = i % STEPS_PER_MEASURE;
+      if (step === 0) {
+        c.classList.add('beat1');
+        c.textContent = String(i / STEPS_PER_MEASURE + 1);
+      } else if (step % 2 === 0) {
+        c.classList.add('beat');
+      }
+      head.append(c);
+      headCells.push(c);
+    }
+    scroll.append(head);
+
+    const body = document.createElement('div');
+    body.className = 'sb-body';
+    cellEls = [];
+    headEls = [];
+
+    for (const track of song.tracks) {
+      const row = document.createElement('div');
+      row.className = 'sb-row';
+
+      const h = document.createElement('div');
+      h.className = 'sb-rowhead';
+      const dot = document.createElement('span');
+      dot.className = 'sb-dot';
+      dot.style.background = track.color;
+      const name = document.createElement('span');
+      name.className = 'sb-trackname';
+      name.textContent = `${trackEmoji(track)} ${track.name}`;
+      name.title = track.name;
+      const mute = document.createElement('button');
+      mute.className = 'sb-mute';
+      mute.type = 'button';
+      mute.textContent = 'M';
+      mute.setAttribute('aria-label', `Mute ${track.name}`);
+      const solo = document.createElement('button');
+      solo.className = 'sb-solo';
+      solo.type = 'button';
+      solo.textContent = 'S';
+      solo.setAttribute('aria-label', `Solo ${track.name}`);
+      mute.addEventListener('click', () => onIntent({ type: 'track-mute', trackId: track.id }));
+      solo.addEventListener('click', () => onIntent({ type: 'track-solo', trackId: track.id }));
+      h.append(dot, name, mute, solo);
+      h.addEventListener('pointerdown', (e) => {
+        // taps on the name/dot select the row; buttons keep their own clicks
+        if (e.target !== h && e.target !== name && e.target !== dot) return;
+        onIntent({ type: 'track-header', trackId: track.id });
+      });
+      row.append(h);
+
+      const cells = document.createElement('div');
+      cells.className = 'sb-cells';
+      cells.style.width = `${steps * size}px`;
+      const trackCells = [];
+      for (let i = 0; i < steps; i += 1) {
+        const c = document.createElement('button');
+        c.type = 'button';
+        c.className = 'sb-cell';
+        c.dataset.i = String(i);
+        if (i % STEPS_PER_MEASURE === 0) c.classList.add('beat1');
+        if ((i + 1) % STEPS_PER_MEASURE === 0) c.classList.add('measure-end');
+        c.setAttribute('aria-label', `${track.name}, step ${i + 1}`);
+        cells.append(c);
+        trackCells.push(c);
+      }
+      bindCellEvents(cells, track, seg.id);
+      row.append(cells);
+      body.append(row);
+      cellEls.push(trackCells);
+      headEls.push(h);
+    }
+
+    scroll.append(body);
+    container.append(scroll);
+    container._scroll = scroll;
+
+    gestures = createGestureEngine({
+      cellSize: () => ZOOM_SIZES[zoom],
+      scalePitches: () => scaleP,
+      emit: (intent) => onIntent(intent),
+      setTimer: (fn, ms) => setTimeout(fn, ms),
+      clearTimer: (id) => clearTimeout(id),
+      onPan: (dx, dy) => { scroll.scrollLeft -= dx; scroll.scrollTop -= dy; },
+    });
+
+    structKey = `${song.tracks.map((t) => t.id).join(',')}|${seg.id}|${steps}|${zoom}`;
+    sync();
+  }
+
+  function sync() {
+    if (!view || !gestures) return;
+    const { song, activeSegmentId, selection, playhead } = view;
+    const seg = song.segments.find((s) => s.id === activeSegmentId) || song.segments[0];
+    const playIdx = playhead && playhead.segmentId === activeSegmentId ? playhead.index : -1;
+
+    song.tracks.forEach((track, r) => {
+      const cells = cellEls[r];
+      if (!cells) return;
+      const clip = track.clips[seg.id] || [];
+      const melodic = isMelodic(track);
+      for (let i = 0; i < cells.length; i += 1) {
+        const el = cells[i];
+        const cell = clip[i] || null;
+        const lit = !!cell;
+        el.classList.toggle('lit', lit);
+        el.classList.toggle('melodic', melodic && lit);
+        el.classList.toggle('drum', !melodic && lit);
+        el.style.background = lit ? track.color : '';
+        if (melodic) {
+          const label = lit ? noteName(cell.pitch) : '';
+          if (el.textContent !== label) el.textContent = label;
+        }
+        const sel = !!selection && selection.trackId === track.id
+          && (selection.index === i || selection.index == null);
+        el.classList.toggle('selected', sel);
+        const ph = i === playIdx;
+        el.classList.toggle('playhead', ph);
+        if (ph && lit) {
+          // retrigger the flash even when the same cell is hit repeatedly
+          el.classList.remove('hit');
+          void el.offsetWidth;
+          el.classList.add('hit');
+        } else {
+          el.classList.remove('hit');
+        }
+      }
+      const head = headEls[r];
+      if (head) {
+        const m = head.querySelector('.sb-mute');
+        const s = head.querySelector('.sb-solo');
+        m.classList.toggle('on', track.mute);
+        s.classList.toggle('on', track.solo);
+        m.setAttribute('aria-pressed', String(track.mute));
+        s.setAttribute('aria-pressed', String(track.solo));
+      }
+    });
+
+    // playhead column glow in the measure header
+    container.querySelectorAll('.sb-headcell').forEach((c, i) => {
+      c.classList.toggle('playhead', i === playIdx);
+    });
+  }
+
+  function render(next) {
+    view = { ...view, ...next };
+    const song = view.song;
+    scaleP = scalePitches(song.key, song.scale);
+    const seg = song.segments.find((s) => s.id === view.activeSegmentId) || song.segments[0];
+    const key = `${song.tracks.map((t) => t.id).join(',')}|${seg.id}|${seg.measures}|${zoom}`;
+    if (key !== structKey) build(); else sync();
+  }
+
+  function setZoom(level) {
+    const z = clamp(Math.round(Number(level)) || 0, 0, 2);
+    zoom = z;
+    if (view) render(view);
+  }
+
+  function scrollToIndex(i, { follow = false } = {}) {
+    const scroll = container._scroll;
+    if (!scroll || !view) return;
+    const seg = view.song.segments.find((s) => s.id === view.activeSegmentId)
+      || view.song.segments[0];
+    const steps = seg.measures * STEPS_PER_MEASURE;
+    const size = ZOOM_SIZES[zoom];
+    const idx = clamp(i, 0, steps - 1);
+    const x = HEAD_W + PAD + idx * size;
+    const band = scroll.clientWidth - HEAD_W - PAD * 2;
+    if (follow) {
+      // only move when the playhead leaves the visible band — never fight
+      // the user's manual scroll
+      if (x < scroll.scrollLeft + HEAD_W
+        || x + size > scroll.scrollLeft + scroll.clientWidth - PAD) {
+        scroll.scrollLeft = Math.max(0, x - HEAD_W - band / 2);
+      }
+    } else {
+      scroll.scrollLeft = Math.max(0, x - HEAD_W - PAD);
+    }
+  }
+
+  function destroy() {
+    if (gestures) { gestures.cancelGrace(); gestures = null; }
+    view = null;
+    structKey = '';
+    container.textContent = '';
+  }
+
+  return { render, setZoom, scrollToIndex, destroy };
+}
