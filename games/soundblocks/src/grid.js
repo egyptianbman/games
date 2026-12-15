@@ -125,7 +125,7 @@ export function createGestureEngine(opts) {
       if (p.dragging) {
         if (p.curPitch !== p.fromPitch) {
           emit({ type: 'cell-pitch', trackId: p.trackId, segId: p.segId, index: p.index,
-            fromPitch: p.fromPitch, toPitch: p.curPitch });
+            fromPitch: p.fromPitch, toPitch: p.curPitch, x: e.clientX, y: e.clientY });
         }
         return;
       }
@@ -134,13 +134,13 @@ export function createGestureEngine(opts) {
       const dy = e.clientY - p.y;
       if (Math.abs(dx) >= DRAG_PX || Math.abs(dy) >= DRAG_PX) return;
       if (!p.cell) {
-        emit({ type: 'cell-tap', trackId: p.trackId, segId: p.segId, index: p.index });
+        emit({ type: 'cell-tap', trackId: p.trackId, segId: p.segId, index: p.index, x: e.clientX, y: e.clientY });
         return;
       }
       // lit cell tap
       if (grace && grace.trackId === p.trackId && grace.index === p.index) {
         cancelGrace();
-        emit({ type: 'cell-open', trackId: p.trackId, segId: p.segId, index: p.index });
+        emit({ type: 'cell-open', trackId: p.trackId, segId: p.segId, index: p.index, x: e.clientX, y: e.clientY });
         return;
       }
       cancelGrace();
@@ -148,7 +148,7 @@ export function createGestureEngine(opts) {
         trackId: p.trackId, index: p.index, segId: p.segId,
         timer: setTimer(() => {
           grace = null;
-          emit({ type: 'cell-remove', trackId: p.trackId, segId: p.segId, index: p.index });
+          emit({ type: 'cell-remove', trackId: p.trackId, segId: p.segId, index: p.index, x: e.clientX, y: e.clientY });
         }, GRACE_MS),
       };
     },

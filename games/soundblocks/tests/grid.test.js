@@ -78,9 +78,9 @@ const move = (x, y) => ({ clientX: x, clientY: y });
 // tap on EMPTY cell → cell-tap immediately, no timer
 {
   const h = harness();
-  h.engine.pointerDown(down(), { trackId: 't1', segId: 's1', index: 4, cell: null, melodic: true });
-  h.engine.pointerUp(up());
-  assert.deepEqual(h.events, [{ type: 'cell-tap', trackId: 't1', segId: 's1', index: 4 }]);
+  h.engine.pointerDown(down(120, 240), { trackId: 't1', segId: 's1', index: 4, cell: null, melodic: true });
+  h.engine.pointerUp(up(120, 240));
+  assert.deepEqual(h.events, [{ type: 'cell-tap', trackId: 't1', segId: 's1', index: 4, x: 120, y: 240 }]);
   assert.equal(h.pendingTimers(), 0);
 }
 
@@ -88,14 +88,14 @@ const move = (x, y) => ({ clientX: x, clientY: y });
 {
   const h = harness();
   const cell = { pitch: 60, velocity: 100 };
-  h.engine.pointerDown(down(), { trackId: 't1', segId: 's1', index: 2, cell, melodic: true });
-  h.engine.pointerUp(up());
+  h.engine.pointerDown(down(200, 100), { trackId: 't1', segId: 's1', index: 2, cell, melodic: true });
+  h.engine.pointerUp(up(200, 100));
   assert.deepEqual(h.events, []);
   assert.equal(h.pendingTimers(), 1);
   for (const [, t] of h.timers) assert.equal(t.ms, 300);
   const [id] = [...h.timers.keys()];
   h.fire(id);
-  assert.deepEqual(h.events, [{ type: 'cell-remove', trackId: 't1', segId: 's1', index: 2 }]);
+  assert.deepEqual(h.events, [{ type: 'cell-remove', trackId: 't1', segId: 's1', index: 2, x: 200, y: 100 }]);
 }
 
 // SECOND tap within grace → cell-open, remove canceled
@@ -103,9 +103,9 @@ const move = (x, y) => ({ clientX: x, clientY: y });
   const h = harness();
   const cell = { pitch: 60, velocity: 100 };
   const args = { trackId: 't1', segId: 's1', index: 2, cell, melodic: true };
-  h.engine.pointerDown(down(), args); h.engine.pointerUp(up());
-  h.engine.pointerDown(down(), args); h.engine.pointerUp(up());
-  assert.deepEqual(h.events, [{ type: 'cell-open', trackId: 't1', segId: 's1', index: 2 }]);
+  h.engine.pointerDown(down(50, 60), args); h.engine.pointerUp(up(50, 60));
+  h.engine.pointerDown(down(50, 60), args); h.engine.pointerUp(up(50, 60));
+  assert.deepEqual(h.events, [{ type: 'cell-open', trackId: 't1', segId: 's1', index: 2, x: 50, y: 60 }]);
   assert.equal(h.pendingTimers(), 0); // grace canceled
 }
 
@@ -140,6 +140,8 @@ const move = (x, y) => ({ clientX: x, clientY: y });
   assert.equal(commits.length, 1);
   assert.equal(commits[0].fromPitch, 60);
   assert.equal(commits[0].toPitch, previews[previews.length - 1].pitch);
+  assert.equal(commits[0].x, 10); // pointer coords ride along for anchoring
+  assert.equal(commits[0].y, -54);
   // no tap/remove side effects
   assert.ok(!h.events.some((e) => e.type === 'cell-tap' || e.type === 'cell-remove'));
 }
