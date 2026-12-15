@@ -69,7 +69,8 @@ games/soundblocks/
 |---|---|---|
 | `games/soundblocks/index.html` | integrator | DOM skeleton (ids binding), file:// guard, CSS+module loads |
 | `games/soundblocks/src/main.js` | integrator | app state machine, wiring, transport glue, autosave |
-| `games/soundblocks/src/model.js` | Agent Core | pure song model, ops, history (undo/redo), scales, serialize |
+| `games/soundblocks/src/gm-data.js` | Agent Core | static data tables: SCALES, KEY_NAMES, GM_PROGRAMS, DRUM_PIECES, TRACK_COLORS (model.js re-exports; palette imports from here) |
+| `games/soundblocks/src/model.js` | Agent Core | pure song model, ops, history (undo/redo), serialize |
 | `games/soundblocks/src/storage.js` | Agent Core | localStorage autosave + 3 slots (never throw) |
 | `games/soundblocks/src/presets.js` | Agent Core | 4 demo songs + surprise-segment generator |
 | `games/soundblocks/src/audio.js` | Agent Audio | SpessaSynth engine wrapper, gesture unlock, load progress |
@@ -115,6 +116,9 @@ games/soundblocks/
 ## Cross-slice contracts (exact)
 
 ### `src/model.js` (Agent Core)
+The data tables (SCALES, KEY_NAMES, GM_PROGRAMS, DRUM_PIECES, TRACK_COLORS)
+live in `src/gm-data.js` (same Core slice); `model.js` re-exports them so the
+contract below holds, and palette/grid import them from `./gm-data.js`.
 ```js
 export const STEPS_PER_MEASURE = 8;
 export const MAX_TRACKS = 24;
