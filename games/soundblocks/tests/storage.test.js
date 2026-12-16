@@ -5,7 +5,7 @@ import { strict as assert } from 'node:assert';
 import {
   saveAutosave, loadAutosave, saveSlot, loadSlot, listSlots, deleteSlot,
 } from '../src/storage.js';
-import { createSong, addTrack, setCell } from '../src/model.js';
+import { createSong, addTrack, setCell, serializeSong, deserializeSong } from '../src/model.js';
 
 // arrays from imported modules trip Bun's strict deepEqual — compare via JSON
 const jsonEq = (a, b, msg) => assert.equal(JSON.stringify(a), JSON.stringify(b), msg);
@@ -70,6 +70,22 @@ const savedLS = globalThis.localStorage;
   assert.equal(deleteSlot(1), true);
   assert.equal(loadSlot(1), null);
   assert.equal(listSlots()[0], null);
+
+  // track ORDER survives save+load (slot + autosave), through the model
+  // validation pass too — regression pin for "re-loading changes order".
+  {
+    const ordered = createSong({ title: 'Order' });
+    const progs = [48, 32, 0];
+    const ids = progs.map((p) => addTrack(ordered, { kind: 'gm', program: p }).id);
+    saveAutosave(ordered);
+    saveSlot(1, ordered);
+    for (const back of [loadAutosave(), loadSlot(1)]) {
+      jsonEq(back.tracks.map((t) => t.id), ids);
+      jsonEq(back.tracks.map((t) => t.sound.program), progs);
+      const validated = deserializeSong(serializeSong(back));
+      jsonEq(validated.tracks.map((t) => t.id), ids, 'validation keeps order');
+    }
+  }
 
   // corrupt payloads → null, no throw
   store.set('soundblocks:slot:2', '{not json');

@@ -1,7 +1,9 @@
 // SoundBlocks — cell editor popover. Floating card near the tapped cell:
 // melodic → horizontal scrollable row of labeled in-scale keys (~2 octaves)
-// + velocity slider (1..127) + trash; drum → velocity + trash only.
-// Closes on outside pointerdown and Escape. Payloads: { pitch?, velocity }.
+// + velocity slider (1..127) + ramp segmented control + trash; drum →
+// velocity + ramp + trash. Closes on outside pointerdown and Escape.
+// Payloads: { pitch?, velocity, ramp }. The slider only reports on release
+// (`change`) — applying per `input` tick closed the popover mid-drag.
 // Styling lives in styles/grid.css (.sb-popover*).
 
 import { noteName } from './grid.js';
@@ -21,9 +23,11 @@ export function createPopover({ container, root } = {}) {
 
   let applyCb = null;
   let trashCb = null;
-  let state = null; // { x, y, kind, pitches, pitch, velocity }
+  let state = null; // { x, y, kind, pitches, pitch, velocity, ramp }
   let outsideHandler = null;
   let keyHandler = null;
+  let keyStrip = null; // pitch-key scroll strip of the current build
+  let centerKey = null; // the current pitch's key button (scroll-center target)
 
   function close() {
     pop.hidden = true;
@@ -47,6 +51,7 @@ export function createPopover({ container, root } = {}) {
     return {
       ...(state.kind === 'melodic' ? { pitch: state.pitch } : {}),
       velocity: state.velocity,
+      ramp: state.ramp,
     };
   }
 
@@ -66,40 +71,90 @@ export function createPopover({ container, root } = {}) {
       pitches: Array.isArray(opts.pitches) ? opts.pitches : [],
       pitch: opts.pitch,
       velocity: clamp(Math.round(opts.velocity) || 100, 1, 127),
+      ramp: clamp(Math.round(opts.ramp) || 0, 0, 2), // 0 none · 1 cresc · 2 decresc
     };
     build();
     pop.hidden = false;
     attachGlobal();
+    position(); // after unhide — sizes are real only once laid out
   }
 
   function build() {
     pop.textContent = '';
+    keyStrip = null;
+    centerKey = null;
     if (state.kind === 'melodic') {
       const keys = document.createElement('div');
       keys.className = 'sb-pop-keys';
-      // ~2 octaves around the current pitch, clamped into 0..127
-      const center = state.pitch != null ? state.pitch : 60;
-      const lo = clamp(center - 12, 0, 127);
-      const hi = clamp(center + 13, 0, 127);
-      for (const p of state.pitches) {
-        if (p < lo || p > hi) continue;
-        const b = document.createElement('button');
-        b.type = 'button';
-        b.className = 'sb-pop-key';
-        b.textContent = noteName(p);
-        b.setAttribute('aria-label', `Pitch ${noteName(p)}`);
-        b.title = `Set pitch ${noteName(p)}`;
-        if (p === state.pitch) b.classList.add('on');
-        b.addEventListener('click', () => {
-          state.pitch = p;
-          pop.querySelectorAll('.sb-pop-key').forEach((k) => k.classList.remove('on'));
-          b.classList.add('on');
-          if (applyCb) applyCb(payload());
-        });
-        keys.append(b);
+      const list = state.pitches;
+      if (list.length) {
+        // Wrap-around window centered on the current pitch (~2 octaves,
+        // capped at 13 keys); wraps at the octave edges so the window is
+        // always full. The scroll strip is centered on the current key
+        // after layout (position()), not left-aligned.
+        const center = state.pitch != null ? state.pitch : 60;
+        let ci = list.indexOf(center);
+        if (ci === -1) {
+          ci = 0;
+          for (let i = 1; i < list.length; i++) {
+            if (Math.abs(list[i] - center) < Math.abs(list[ci] - center)) ci = i;
+          }
+        }
+        const span = Math.min(13, list.length);
+        const start = ci - Math.floor((span - 1) / 2);
+        const mod = (n) => ((n % list.length) + list.length) % list.length;
+        for (let k = 0; k < span; k++) {
+          const p = list[mod(start + k)];
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'sb-pop-key';
+          b.textContent = noteName(p);
+          b.setAttribute('aria-label', `Pitch ${noteName(p)}`);
+          b.title = `Set pitch ${noteName(p)}`;
+          if (p === state.pitch) { b.classList.add('on'); centerKey = b; }
+          b.addEventListener('click', () => {
+            state.pitch = p;
+            pop.querySelectorAll('.sb-pop-key').forEach((x) => x.classList.remove('on'));
+            b.classList.add('on');
+            if (applyCb) applyCb(payload());
+          });
+          keys.append(b);
+        }
+        keyStrip = keys;
+        pop.append(keys);
       }
-      pop.append(keys);
     }
+
+    const ramp = document.createElement('div');
+    ramp.className = 'sb-pop-ramp';
+    ramp.setAttribute('role', 'group');
+    ramp.setAttribute('aria-label', 'Velocity ramp');
+    const RAMPS = [
+      { v: 0, label: 'none', title: 'No ramp — constant velocity' },
+      { v: 1, label: 'cresc.', title: 'Crescendo — velocity rises across the loop' },
+      { v: 2, label: 'decresc.', title: 'Decrescendo — velocity falls across the loop' },
+    ];
+    const rampBtns = RAMPS.map(({ v, label, title }) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'sb-pop-ramp-btn';
+      b.textContent = label;
+      b.title = title;
+      b.setAttribute('aria-label', title);
+      b.setAttribute('aria-pressed', String(state.ramp === v));
+      if (state.ramp === v) b.classList.add('on');
+      b.addEventListener('click', () => {
+        state.ramp = v;
+        rampBtns.forEach((x, i) => {
+          x.classList.toggle('on', RAMPS[i].v === v);
+          x.setAttribute('aria-pressed', String(RAMPS[i].v === v));
+        });
+        if (applyCb) applyCb(payload());
+      });
+      ramp.append(b);
+      return b;
+    });
+    pop.append(ramp);
 
     const row = document.createElement('div');
     row.className = 'sb-pop-row';
@@ -112,15 +167,24 @@ export function createPopover({ container, root } = {}) {
     vel.className = 'sb-pop-vel';
     vel.setAttribute('aria-label', 'Velocity');
     vel.title = 'Velocity';
-    vel.addEventListener('input', () => {
-      state.velocity = Number(vel.value);
-      velLabel.textContent = vel.value;
-      if (applyCb) applyCb(payload());
-    });
 
     const velLabel = document.createElement('span');
     velLabel.className = 'sb-pop-vellabel';
     velLabel.textContent = String(state.velocity);
+
+    // Live label while dragging; report ONCE on release. Applying per `input`
+    // tick made the consumer close the popover mid-drag (the reported bug).
+    vel.addEventListener('input', () => {
+      state.velocity = Number(vel.value);
+      velLabel.textContent = vel.value;
+    });
+    vel.addEventListener('change', () => {
+      state.velocity = Number(vel.value);
+      velLabel.textContent = vel.value;
+      // close:false — the popover stays open after a slider release so the
+      // user can keep editing (pitch keys / ramp / outside click still close)
+      if (applyCb) applyCb({ ...payload(), close: false });
+    });
 
     const trash = document.createElement('button');
     trash.type = 'button';
@@ -136,7 +200,12 @@ export function createPopover({ container, root } = {}) {
     row.append(vel, velLabel, trash);
     pop.append(row);
 
-    // position near the anchor, clamped to viewport
+  }
+
+  function position() {
+    // position near the anchor, clamped to viewport. Runs AFTER unhide so
+    // offsetWidth/offsetLeft are real; also centers the pitch-key strip on
+    // the current key (no more "always all the way left").
     pop.style.left = '0px';
     pop.style.top = '0px';
     const w = pop.offsetWidth;
@@ -145,6 +214,10 @@ export function createPopover({ container, root } = {}) {
     const vh = window.innerHeight || 600;
     pop.style.left = `${clamp(state.x - w / 2, 8, Math.max(8, vw - w - 8))}px`;
     pop.style.top = `${clamp(state.y - h - 12, 8, Math.max(8, vh - h - 8))}px`;
+    if (keyStrip && centerKey) {
+      keyStrip.scrollLeft = Math.max(0,
+        centerKey.offsetLeft - (keyStrip.clientWidth - centerKey.offsetWidth) / 2);
+    }
   }
 
   function onApply(cb) { applyCb = cb; }

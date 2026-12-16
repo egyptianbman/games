@@ -1,15 +1,16 @@
 // SoundBlocks — step-grid view. Renders ONLY the active segment.
-// Markup owned by grid.js (container starts empty). Emits intents:
-//   cell-tap | cell-remove | cell-open | cell-pitch | cell-pitch-preview
-//   track-header | track-mute | track-solo
+// Emits intents:
+//   cell-tap | cell-remove | cell-open | cell-pitch-preview | paint-pitch
+//   play-from | track-header | track-mute | track-solo
 // Pure helpers (noteName, scalePitches, dragPitchFrom) and the gesture engine
 // are exported for headless tests; the DOM wiring is a thin layer on top.
 
 import { GM_PROGRAMS, DRUM_PIECES } from './gm-data.js';
+import { effSound } from './model.js';
 
 export const STEPS_PER_MEASURE = 8;
 export const ZOOM_SIZES = [20, 32, 48]; // 0 small · 1 medium (big) · 2 big
-const DRAG_PX = 8; // vertical travel before a pitch drag starts
+const DRAG_PX = 8; // movement past this starts a paint drag
 const GRACE_MS = 300; // second tap within this window opens the popover
 const LONG_PRESS_MS = 450; // hold still this long on ANY cell → popover
 const HEAD_W = 176; // sticky row-header width (kept in sync with grid.css)
@@ -69,20 +70,27 @@ export function dragPitchFrom(startPitch, dy, { cellSize, scalePitches: sp }) {
 //  - long-press ≥ LONG_PRESS_MS without movement on ANY cell → cell-open
 //    (canceling any pending remove grace)
 //  - contextmenu (right-click) on any cell → cell-open
-//  - vertical drag ≥ DRAG_PX on a lit melodic cell → cancel grace, start
-//                      pitch drag: cell-pitch-preview per scale-step change,
-//                      ONE cell-pitch {fromPitch, toPitch} on release
-//  - any other drag pans the scroll container (no intent)
+//  - click a measure-number header → play-from { segId, step }
+//  - drag started on a LIT cell (ANY track) or Shift+drag → erase paint:
+//                      cell-remove per entered cell (replaces pitch slide;
+//                      pitch editing lives in the popover)
+//  - drag started on an EMPTY cell → paint ADD: cell-tap {pitch} per entered
+//                      cell; X is the step axis, Y the PITCH axis — the hit
+//                      clamps to the stroke row, vertical travel steps the
+//                      pitch of the cells being added (paint-pitch
+//                      {indices,fromPitch,toPitch} + cell-pitch-preview)
+//  - a stroke cancels when the pointer leaves the grid: erase → any exit;
+//    add → horizontal exit only (vertical travel is the pitch axis)
 
 export function createGestureEngine(opts) {
   const {
     cellSize = () => 32, scalePitches: sp = () => [],
-    emit, setTimer, clearTimer, onPan = () => {},
+    emit, setTimer, clearTimer, paintAt = () => null,
+    onPitchStep = null,
   } = opts;
   let press = null;
   let grace = null; // { trackId, index, segId, timer } pending cell-remove
   let dbl = null; // { trackId, index, timer } cell just added; next tap → open
-
   function cancelGrace() {
     if (grace) { clearTimer(grace.timer); grace = null; }
   }
@@ -94,13 +102,17 @@ export function createGestureEngine(opts) {
   }
 
   return {
-    pointerDown(e, { trackId, segId, index, cell, melodic }) {
+    pointerDown(e, { trackId, segId, index, cell, melodic, pitch }) {
       if (e.button != null && e.button !== 0) return; // right/middle → contextmenu
       press = {
         trackId, segId, index, cell, melodic,
         x: e.clientX, y: e.clientY,
-        dragging: false, fromPitch: cell ? cell.pitch : null,
-        curPitch: cell ? cell.pitch : null, moved: false,
+        moved: false, cancelled: false,
+        erase: !!e.shiftKey, // Shift+drag on ANY track → erase paint
+        paint: null, // 'add' | 'erase' once a paint drag starts; null otherwise
+        painted: new Set(), // indices already emitted during this paint drag
+        startPitch: pitch != null ? pitch : 60, // stroke pitch origin (add paint)
+        strokePitch: null, // current stepped pitch of the add stroke
         longFired: false, longTimer: null,
       };
       press.longTimer = setTimer(() => {
@@ -116,29 +128,45 @@ export function createGestureEngine(opts) {
       }
     },
     pointerMove(e) {
-      if (!press) return;
+      if (!press || press.cancelled) return;
       const dx = e.clientX - press.x;
       const dy = e.clientY - press.y;
-      if (!press.dragging && Math.abs(dx) < DRAG_PX && Math.abs(dy) < DRAG_PX) return;
+      if (!press.paint && Math.abs(dx) < DRAG_PX && Math.abs(dy) < DRAG_PX) return;
       press.moved = true;
       clearLong(); // movement cancels the long-press hold
-      if (!press.dragging && press.melodic && press.cell && Math.abs(dy) >= DRAG_PX) {
-        press.dragging = true;
+      if (!press.paint) {
         cancelGrace(); // a drag cancels any pending tap grace
+        // LIT cell (any track) or Shift → erase paint; EMPTY → add paint.
+        if (press.erase || press.cell) press.paint = 'erase';
+        else press.paint = 'add';
       }
-      if (press.dragging) {
-        const next = dragPitchFrom(press.fromPitch, dy, {
+      const hit = paintAt(e.clientX, e.clientY, press.trackId, press.paint);
+      if (!hit) { press.cancelled = true; return; } // left the grid → cancel stroke
+      if (press.paint === 'add' && press.melodic) {
+        // vertical travel steps the pitch of the cells being added
+        if (press.strokePitch == null) press.strokePitch = press.startPitch;
+        const next = dragPitchFrom(press.startPitch, dy, {
           cellSize: cellSize(), scalePitches: sp(),
         });
-        if (next !== press.curPitch) {
-          press.curPitch = next;
+        if (next !== press.strokePitch) {
+          const from = press.strokePitch;
+          press.strokePitch = next;
           emit({ type: 'cell-pitch-preview', trackId: press.trackId, segId: press.segId,
             index: press.index, pitch: next });
+          emit({ type: 'paint-pitch', trackId: press.trackId, segId: press.segId,
+            indices: [...press.painted], fromPitch: from, toPitch: next });
+          if (onPitchStep) onPitchStep(press.trackId, next, [...press.painted]);
         }
-      } else {
-        onPan(dx, dy);
-        press.x = e.clientX;
-        press.y = e.clientY;
+      }
+      for (const idx of [press.index, hit.index]) {
+        if (!press.painted.has(idx)) {
+          press.painted.add(idx);
+          const it = { type: press.paint === 'add' ? 'cell-tap' : 'cell-remove',
+            trackId: press.trackId, segId: press.segId, index: idx,
+            x: e.clientX, y: e.clientY };
+          if (press.paint === 'add' && press.melodic) it.pitch = press.strokePitch ?? press.startPitch;
+          emit(it);
+        }
       }
     },
     pointerUp(e) {
@@ -146,14 +174,8 @@ export function createGestureEngine(opts) {
       const p = press;
       press = null;
       clearLong(p);
-      if (p.dragging) {
-        if (p.curPitch !== p.fromPitch) {
-          emit({ type: 'cell-pitch', trackId: p.trackId, segId: p.segId, index: p.index,
-            fromPitch: p.fromPitch, toPitch: p.curPitch, x: e.clientX, y: e.clientY });
-        }
-        return;
-      }
-      if (p.moved || p.longFired) return; // pan, jitter, or hold already opened
+      if (p.paint) return; // stroke already emitted everything live
+      if (p.moved || p.longFired) return; // jitter or hold already opened
       const dx = e.clientX - p.x;
       const dy = e.clientY - p.y;
       if (Math.abs(dx) >= DRAG_PX || Math.abs(dy) >= DRAG_PX) return;
@@ -192,10 +214,57 @@ export function createGestureEngine(opts) {
       cancelGrace();
       emit({ type: 'cell-open', trackId, segId, index, x: e.clientX, y: e.clientY });
     },
+    headerClick(segId, step, e = { clientX: 0, clientY: 0 }) {
+      cancelGrace();
+      emit({ type: 'play-from', segId, step, x: e.clientX, y: e.clientY });
+    },
     pointerCancel() { const p = press; press = null; clearLong(p); },
     cancelGrace,
     cancelPending() { cancelGrace(); cancelDbl(); },
   };
+}
+
+// Per-note shade: cell lightness follows pitch within the track's hue
+// (pitch 24..108 → lightness 22%..55%). Hex parsed once per color, memoized.
+const hslCache = new Map();
+function hexToHsl(hex) {
+  let v = hslCache.get(hex);
+  if (v) return v;
+  const m = /^#?([0-9a-f]{6})$/i.exec(hex || '');
+  if (!m) { v = { h: 0, s: 0, l: 50 }; hslCache.set(hex, v); return v; }
+  const n = parseInt(m[1], 16);
+  const r = ((n >> 16) & 255) / 255, g = ((n >> 8) & 255) / 255, b = (n & 255) / 255;
+  const max = Math.max(r, g, b), min = Math.min(r, g, b), d = max - min;
+  const l = (max + min) / 2;
+  const s = d === 0 ? 0 : d / (1 - Math.abs(2 * l - 1));
+  let h = 0;
+  if (d !== 0) {
+    if (max === r) h = ((g - b) / d) % 6;
+    else if (max === g) h = (b - r) / d + 2;
+    else h = (r - g) / d + 4;
+    h *= 60;
+    if (h < 0) h += 360;
+  }
+  v = { h: Math.round(h), s: Math.round(s * 100), l: Math.round(l * 100) };
+  hslCache.set(hex, v);
+  return v;
+}
+function pitchShade(track, pitch) {
+  const { h, s } = hexToHsl(track.color);
+  const t = clamp((pitch - 24) / (108 - 24), 0, 1);
+  return `hsl(${h} ${s}% ${(22 + t * 33).toFixed(1)}%)`;
+}
+
+// Display label of a sound (GM program name / drum piece name). The row head
+// always shows the EFFECTIVE sound's label, never the user track name —
+// track.name is MIDI-export metadata, not row display.
+function soundLabel(sound) {
+  if (sound.kind === 'drum') {
+    const piece = DRUM_PIECES.find((d) => d.gmKey === sound.gmKey);
+    return piece ? piece.name : `Drum ${sound.gmKey}`;
+  }
+  const p = GM_PROGRAMS[clamp(Math.round(sound.program), 0, 127)];
+  return p ? p.name : `Program ${sound.program}`;
 }
 
 // ---------- DOM view ----------
@@ -208,13 +277,14 @@ export function createGrid({ container, onIntent }) {
   let gestures = null;
   let cellEls = []; // per track: array of cell elements
   let headEls = []; // per track: row-header element
+  let rowEls = []; // per track: row element (visibility toggling)
 
-  function trackEmoji(track) {
-    if (track.sound.kind === 'drum') {
-      const piece = DRUM_PIECES.find((d) => d.gmKey === track.sound.gmKey);
+  function trackEmoji(sound) {
+    if (sound.kind === 'drum') {
+      const piece = DRUM_PIECES.find((d) => d.gmKey === sound.gmKey);
       return piece ? piece.emoji : '🥁';
     }
-    const p = GM_PROGRAMS[clamp(Math.round(track.sound.program), 0, 127)];
+    const p = GM_PROGRAMS[clamp(Math.round(sound.program), 0, 127)];
     return p ? p.emoji : '🎵';
   }
 
@@ -229,6 +299,7 @@ export function createGrid({ container, onIntent }) {
         trackId: track.id, segId, index,
         cell: clip ? clip[index] : null,
         melodic: isMelodic(track),
+        pitch: track.pitchCursor, // stroke-pitch origin for add-paint
       });
     });
     cellsEl.addEventListener('pointermove', (e) => gestures.pointerMove(e));
@@ -270,6 +341,10 @@ export function createGrid({ container, onIntent }) {
       if (step === 0) {
         c.classList.add('beat1');
         c.textContent = String(i / STEPS_PER_MEASURE + 1);
+        c.title = 'Play from this measure';
+        c.addEventListener('click', (ev) => {
+          if (gestures) gestures.headerClick(seg.id, i, ev);
+        });
       } else if (step % 2 === 0) {
         c.classList.add('beat');
       }
@@ -282,6 +357,7 @@ export function createGrid({ container, onIntent }) {
     body.className = 'sb-body';
     cellEls = [];
     headEls = [];
+    rowEls = [];
 
     for (const track of song.tracks) {
       const row = document.createElement('div');
@@ -294,8 +370,9 @@ export function createGrid({ container, onIntent }) {
       dot.style.background = track.color;
       const name = document.createElement('span');
       name.className = 'sb-trackname';
-      name.textContent = `${trackEmoji(track)} ${track.name}`;
-      name.title = track.name;
+      const eff = effSound(seg, track);
+      name.textContent = `${trackEmoji(eff)} ${soundLabel(eff)}`;
+      name.title = soundLabel(eff);
       const mute = document.createElement('button');
       mute.className = 'sb-mute';
       mute.type = 'button';
@@ -320,6 +397,7 @@ export function createGrid({ container, onIntent }) {
 
       const cells = document.createElement('div');
       cells.className = 'sb-cells';
+      cells.dataset.trackId = track.id;
       cells.style.width = `${steps * size}px`;
       const trackCells = [];
       for (let i = 0; i < steps; i += 1) {
@@ -330,7 +408,7 @@ export function createGrid({ container, onIntent }) {
         if (i % STEPS_PER_MEASURE === 0) c.classList.add('beat1');
         if ((i + 1) % STEPS_PER_MEASURE === 0) c.classList.add('measure-end');
         c.setAttribute('aria-label', `${track.name}, step ${i + 1}`);
-        c.title = `${track.name}, step ${i + 1}`;
+        c.title = `${track.name}, step ${i + 1} — drag to paint or erase · right-click to edit · shade = pitch`;
         cells.append(c);
         trackCells.push(c);
       }
@@ -339,6 +417,7 @@ export function createGrid({ container, onIntent }) {
       body.append(row);
       cellEls.push(trackCells);
       headEls.push(h);
+      rowEls.push(row);
     }
 
     scroll.append(body);
@@ -351,7 +430,46 @@ export function createGrid({ container, onIntent }) {
       emit: (intent) => onIntent(intent),
       setTimer: (fn, ms) => setTimeout(fn, ms),
       clearTimer: (id) => clearTimeout(id),
-      onPan: (dx, dy) => { scroll.scrollLeft -= dx; scroll.scrollTop -= dy; },
+      // paint-drag hit test. Erase (or anything non-add): the cell under
+      // the pointer, same row only — any exit cancels. Add: X is the step
+      // axis and Y the pitch axis, so the hit clamps to the stroke row
+      // (vertical travel steps pitch instead of cancelling); only a
+      // horizontal exit leaves the grid.
+      paintAt: (x, y, trackId, mode) => {
+        if (mode === 'add' && view) {
+          const r = view.song.tracks.findIndex((t) => t.id === trackId);
+          const first = cellEls[r] && cellEls[r][0];
+          if (!first) return null;
+          const rect = first.parentElement.getBoundingClientRect();
+          if (x < rect.left || x > rect.right) return null;
+          const steps = cellEls[r].length;
+          const idx = Math.min(steps - 1, Math.max(0,
+            Math.floor((x - rect.left) / ZOOM_SIZES[zoom])));
+          return { index: idx };
+        }
+        const el = document.elementFromPoint(x, y);
+        const c = el && el.closest ? el.closest('.sb-cell') : null;
+        if (!c) return null;
+        const cellsEl = c.parentElement;
+        if (!cellsEl || cellsEl.dataset.trackId !== trackId) return null;
+        return { index: Number(c.dataset.i) };
+      },
+      // live label+shade updates while an add-stroke steps pitch (no re-render)
+      onPitchStep: (trackId, pitch, indices) => {
+        const v = view;
+        if (!v) return;
+        const r = v.song.tracks.findIndex((t) => t.id === trackId);
+        const track = v.song.tracks[r];
+        const cells = cellEls[r];
+        if (!track || !cells) return;
+        for (const idx of indices) {
+          const el = cells[idx];
+          if (!el) continue;
+          el.classList.add('lit');
+          el.style.background = pitchShade(track, pitch);
+          if (isMelodic(track)) el.textContent = noteName(pitch);
+        }
+      },
     });
 
     // NOTE: must match the key render() computes — it uses seg.measures,
@@ -369,6 +487,10 @@ export function createGrid({ container, onIntent }) {
     const playIdx = playhead && playhead.segmentId === activeSegmentId ? playhead.index : -1;
 
     song.tracks.forEach((track, r) => {
+      const row = rowEls[r];
+      if (row) {
+        row.style.display = seg.hiddenTracks.includes(track.id) ? 'none' : '';
+      }
       const cells = cellEls[r];
       if (!cells) return;
       const clip = track.clips[seg.id] || [];
@@ -380,7 +502,7 @@ export function createGrid({ container, onIntent }) {
         el.classList.toggle('lit', lit);
         el.classList.toggle('melodic', melodic && lit);
         el.classList.toggle('drum', !melodic && lit);
-        el.style.background = lit ? track.color : '';
+        el.style.background = lit ? pitchShade(track, cell.pitch) : '';
         if (melodic) {
           const label = lit ? noteName(cell.pitch) : '';
           if (el.textContent !== label) el.textContent = label;
@@ -407,6 +529,12 @@ export function createGrid({ container, onIntent }) {
         s.classList.toggle('on', track.solo);
         m.setAttribute('aria-pressed', String(track.mute));
         s.setAttribute('aria-pressed', String(track.solo));
+        const nm = head.querySelector('.sb-trackname');
+        if (nm) {
+          const eff = effSound(seg, track);
+          const label = `${trackEmoji(eff)} ${soundLabel(eff)}`;
+          if (nm.textContent !== label) nm.textContent = label;
+        }
       }
     });
 

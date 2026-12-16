@@ -245,6 +245,7 @@ export async function importMidi(arrayBuffer, { snapToScale = false } = {}) {
 // ---------- export ----------
 
 export function exportMidi(song) {
+  // By design: SMF has no per-section state, so seg.soundOverrides/hiddenTracks are not carried.
   const warnings = [];
   const tempo = clamp(Math.round(song.tempo) || 120, 60, 200);
 

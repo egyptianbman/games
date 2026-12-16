@@ -7,7 +7,7 @@ import { strict as assert } from 'node:assert';
 import { createTransport, channelFor } from '../src/scheduler.js';
 import {
   createSong, addTrack, setCell, setSegmentRepeat, setSegmentLoop,
-  insertSegment, STEPS_PER_MEASURE,
+  insertSegment, STEPS_PER_MEASURE, setSegSound, setSegHidden,
 } from '../src/model.js';
 
 function fakeEngine() {
@@ -88,7 +88,7 @@ withFakeTimers((tick) => {
   assert.equal(tr.position(), null);
 });
 
-// ── 2. repeat expansion + auto-stop at song end ─────────────────────────
+// ── 2. repeat expansion + whole-song auto-loop at the end ──────────────
 withFakeTimers((tick) => {
   const song = fixture({ tracks: [{ kind: 'gm', program: 0, cells: { 0: [60, 100] } }] });
   setSegmentRepeat(song, song.segments[0].id, 3);
@@ -104,10 +104,14 @@ withFakeTimers((tick) => {
   tick();
   assert.deepEqual(starts(), [0, 8, 16]);
   engine.advance(8);
-  tick(); // song played out → transport stops itself
-  assert.equal(tr.isPlaying, false);
-  assert.equal(tr.position(), null);
-  assert.deepEqual(starts(), [0, 8, 16]);
+  tick(); // song end → wraps to segment 0 pass 0, keeps playing
+  assert.equal(tr.isPlaying, true);
+  assert.equal(engine.stopAllCalls, 0);
+  assert.deepEqual(starts(), [0, 8, 16, 24]);
+  const pos = tr.position();
+  assert.equal(pos.segmentId, song.segments[0].id);
+  assert.equal(pos.passIndex, 0);
+  tr.stop();
 });
 
 // ── 3. loop segment continues past its end until stop() ─────────────────
@@ -263,20 +267,180 @@ withFakeTimers((tick) => {
   tr.stop();
 });
 
-// ── 10. song-end auto-stop also panics the engine ───────────────────────
+// ── 10. whole-song auto-loop wraps across the end (no stop, no panic) ──
 withFakeTimers((tick) => {
-  const song = fixture({ tracks: [{ kind: 'gm', program: 0, cells: { 0: [60, 100] } }] });
+  const song = fixture({
+    segments: 2,
+    tracks: [{ kind: 'gm', program: 0, cells: { 0: [60, 100] } }],
+  });
   const engine = fakeEngine();
   const tr = createTransport({ getSong: () => song, engine });
   tr.play();
   engine.advance(8.05);
   tick();
-  engine.advance(8);
+  engine.advance(8.05);
+  tick(); // past the last segment → wraps to segment 0
+  assert.equal(tr.isPlaying, true);
+  assert.equal(engine.stopAllCalls, 0);
+  assert.deepEqual(notesOf(engine.events).map((e) => e.startSec), [0, 8, 16]);
+  const pos = tr.position();
+  assert.equal(pos.segmentId, song.segments[0].id);
+  assert.equal(pos.passIndex, 0);
+  assert.equal(pos.index, 0); // playhead continuous across the wrap
+  tr.stop();
+  assert.equal(engine.stopAllCalls, 1); // stop() still panics the engine
+});
+
+
+// ── 11. per-section tempo: override + explicit inherit (0) ─────────────
+withFakeTimers((tick) => {
+  const song = fixture({
+    tempo: 120, segments: 3,
+    tracks: [{ kind: 'gm', program: 0, cells: { 0: [60, 100], 1: [62, 100] } }],
+  });
+  song.segments[1].tempo = 0; // explicit inherit → song tempo
+  song.segments[2].tempo = 240; // override → 0.125 s steps
+  const engine = fakeEngine();
+  const tr = createTransport({ getSong: () => song, engine });
+  tr.play();
+  engine.advance(8.05);
   tick();
-  engine.advance(8);
-  tick(); // song played out
-  assert.equal(tr.isPlaying, false);
-  assert.equal(engine.stopAllCalls, 1);
+  engine.advance(8.05);
+  tick();
+  assert.deepEqual(notesOf(engine.events).map((e) => [e.startSec, e.durationSec]),
+    [[0, 0.225], [0.25, 0.225], // seg 1 @ 120
+      [8, 0.225], [8.25, 0.225], // seg 2 inherits 120
+      [16, 0.1125], [16.125, 0.1125]]); // seg 3 @ 240
+  tr.stop();
+});
+
+// ── 12. play({segId, step}) starts at that segment/step ────────────────
+withFakeTimers(() => {
+  const song = fixture({
+    segments: 3,
+    tracks: [{ kind: 'gm', program: 0, cells: { 4: [67, 100] } }],
+  });
+  const engine = fakeEngine();
+  const tr = createTransport({ getSong: () => song, engine });
+  tr.play({ segId: song.segments[1].id, step: 4 });
+  assert.deepEqual(tr.position(), {
+    segmentId: song.segments[1].id, index: 4, passIndex: 0, segmentCount: 3,
+  });
+  // passStart back-dates so the step-4 note sounds at "now"
+  assert.deepEqual(notesOf(engine.events).map((e) => [e.startSec, e.pitch]), [[0, 67]]);
+  tr.stop();
+  // unknown segId → falls back to the beginning
+  tr.play({ segId: 'ghost', step: 10 });
+  assert.equal(tr.position().segmentId, song.segments[0].id);
+  assert.equal(tr.position().index, 0);
+  tr.stop();
+  // no arg → beginning, as before
+  tr.play();
+  assert.equal(tr.position().index, 0);
+  tr.stop();
+});
+
+// ── 13. legato: consecutive same-pitch cells merge into ONE note ───────
+withFakeTimers((tick) => {
+  const song = fixture({
+    tracks: [{ kind: 'gm', program: 0, cells: {
+      0: [60, 100], 1: [60, 100], 2: [60, 100], 3: [64, 100],
+    } }],
+  });
+  const engine = fakeEngine();
+  const tr = createTransport({ getSong: () => song, engine });
+  tr.play();
+  engine.advance(0.9);
+  tick();
+  // run of 3 → single note at step 0 lasting 3 steps (0.75 s); next cell at 0.75
+  assert.deepEqual(
+    notesOf(engine.events).map((e) => [e.startSec, e.pitch, e.durationSec]),
+    [[0, 60, 0.75], [0.75, 64, 0.225]],
+  );
+  tr.stop();
+});
+
+// ── 14. dynamics ramps: 4-note window, both directions, boundaries ─────
+{
+  const rampSong = (rampStep, ramp, nNotes) => {
+    const cells = {};
+    for (let i = 0; i < nNotes; i += 1) cells[i] = [60 + i, 100];
+    const song = fixture({ tracks: [{ kind: 'gm', program: 0, cells }] });
+    const clip = song.tracks[0].clips[song.segments[0].id];
+    clip[rampStep] = { ...clip[rampStep], ramp };
+    return song;
+  };
+  const runVelocities = (song) => {
+    const engine = fakeEngine();
+    let tickFn;
+    const realSet = globalThis.setInterval;
+    const realClear = globalThis.clearInterval;
+    globalThis.setInterval = (f) => { tickFn = f; return 1; };
+    globalThis.clearInterval = () => { tickFn = null; };
+    const tr = createTransport({ getSong: () => song, engine });
+    try {
+      tr.play();
+      for (let i = 0; i < 10; i += 1) { engine.advance(0.26); if (tickFn) tickFn(); }
+    } finally {
+      globalThis.setInterval = realSet;
+      globalThis.clearInterval = realClear;
+      tr.stop();
+    }
+    return notesOf(engine.events).map((e) => e.velocity);
+  };
+
+  // crescendo: [0.25, 0.5, 0.75, 1] over the 4-note window
+  assert.deepEqual(runVelocities(rampSong(0, 1, 4)), [25, 50, 75, 100]);
+  // decrescendo: [1, 0.75, 0.5, 0.25]
+  assert.deepEqual(runVelocities(rampSong(0, 2, 4)), [100, 75, 50, 25]);
+  // window boundary: 5th note is OUTSIDE the window (raw velocity)
+  assert.deepEqual(runVelocities(rampSong(0, 1, 5)), [25, 50, 75, 100, 100]);
+  // ramp mid-clip: notes before it are untouched
+  assert.deepEqual(runVelocities(rampSong(1, 2, 4)), [100, 100, 75, 50]);
+  // gaps don't advance the window: ramp @0, empty 1-2, notes 3,4,5
+  {
+    const cells = { 0: [60, 100], 3: [62, 100], 4: [64, 100], 5: [65, 100] };
+    const song = fixture({ tracks: [{ kind: 'gm', program: 0, cells }] });
+    const clip = song.tracks[0].clips[song.segments[0].id];
+    clip[0] = { ...clip[0], ramp: 1 };
+    assert.deepEqual(runVelocities(song), [25, 50, 75, 100]);
+  }
+  // clamp to 1..127
+  {
+    const song = rampSong(0, 2, 4);
+    const clip = song.tracks[0].clips[song.segments[0].id];
+    for (const c of clip) if (c) c.velocity = 4;
+    assert.deepEqual(runVelocities(song), [4, 3, 2, 1]);
+  }
+}
+
+// ── 15. per-section: hidden tracks + sound overrides ────────────────────
+withFakeTimers((tick) => {
+  const song = fixture({
+    tempo: 120, segments: 2,
+    tracks: [
+      { kind: 'gm', program: 5, cells: { 0: [60, 100] } },
+      { kind: 'drum', gmKey: 36, cells: { 0: [36, 100] } },
+    ],
+  });
+  const [segA, segB] = song.segments;
+  const [t1, t2] = song.tracks;
+  setSegHidden(song, segA.id, t2.id, true); // drum hidden in segment A only
+  setSegSound(song, segB.id, t1.id, { kind: 'gm', program: 40 }); // override in segment B
+
+  const engine = fakeEngine();
+  const tr = createTransport({ getSong: () => song, engine });
+  tr.play();
+  // segment A (0–8 s): melody with GLOBAL program 5, no drum
+  assert.deepEqual(notesOf(engine.events).map((e) => [e.startSec, e.channel, e.pitch]), [[0, 0, 60]]);
+  assert.deepEqual(programOf(engine.events).map((e) => e.program), [5]);
+  engine.advance(8.0); // cross into segment B (4 measures × 8 steps × 0.25 s)
+  tick();
+  // segment B: override program 40, drum audible again
+  assert.deepEqual(notesOf(engine.events).map((e) => [e.startSec, e.channel, e.pitch]),
+    [[0, 0, 60], [8, 0, 60], [8, 9, 36]]);
+  assert.deepEqual(programOf(engine.events).map((e) => e.program), [5, 40]);
+  tr.stop();
 });
 
 console.log('scheduler.test.js: all tests passed');

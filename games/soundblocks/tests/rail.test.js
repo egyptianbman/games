@@ -2,7 +2,7 @@
 //   await import('/home/beshoy/junk/games/games/soundblocks/tests/rail.test.js')
 
 import { strict as assert } from 'node:assert';
-import { computeDropIndex, modelIndexFor, menuActions } from '../src/rail.js';
+import { computeDropIndex, modelIndexFor, menuActions, tempoBadge } from '../src/rail.js';
 import {
   moveSegment, setSegmentMeasures, setSegmentRepeat, setSegmentLoop,
   duplicateSegment, insertSegment, removeSegment, renameSegment,
@@ -40,6 +40,11 @@ function apply(song, intent) {
     case 'remove': return removeSegment(song, intent.id);
     case 'rename': return renameSegment(song, intent.id, intent.name);
     case 'jump': return; // no model change
+    case 'play-section': return; // no model change (transport only)
+    case 'section-tempo': {
+      const s = song.segments.find((x) => x.id === intent.segId);
+      return (s.tempo = intent.tempo > 0 ? intent.tempo : 0);
+    }
     default: assert.fail(`unknown intent ${intent.type}`);
   }
 }
@@ -177,6 +182,40 @@ function apply(song, intent) {
   apply(song, { type: 'remove', id: 'c' });
   assert.equal(song.segments.length, 4);
   assert.ok(!song.segments.some((s) => s.id === 'c'));
+}
+
+// ---------- play-from-section / section tempo menu items ----------
+
+{
+  const s = seg('x', 'Verse');
+  const acts = menuActions(s);
+  assert.deepEqual(
+    acts.filter((a) => a.intent.type === 'play-section').map((a) => a.intent),
+    [{ type: 'play-section', segId: 'x' }],
+    'Play from this section emits play-section intent',
+  );
+  const st = acts.find((a) => a.intent.type === 'section-tempo');
+  assert.ok(st, 'Section tempo… item present');
+  assert.equal(st.intent.segId, 'x');
+  assert.equal(st.intent.tempo, undefined, 'tempo is the needs-prompt sentinel');
+}
+
+// ---------- chip tempo badge ----------
+
+{
+  assert.equal(tempoBadge(seg('a', 'A')), null, 'no tempo → no badge');
+  assert.equal(tempoBadge(seg('a', 'A', { tempo: 0 })), null, '0 → inherit, no badge');
+  assert.equal(tempoBadge(seg('a', 'A', { tempo: 140 })), '140', 'override shows the number');
+}
+
+// ---------- section-tempo intent applies to the model ----------
+
+{
+  const song = fixtureSong();
+  apply(song, { type: 'section-tempo', segId: 'b', tempo: 140 });
+  assert.equal(song.segments[1].tempo, 140);
+  apply(song, { type: 'section-tempo', segId: 'b', tempo: 0 });
+  assert.equal(song.segments[1].tempo, 0, 'clear returns to 0 (inherits song tempo)');
 }
 
 console.log('rail.test.js: all assertions passed');

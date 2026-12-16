@@ -39,10 +39,17 @@ export function menuActions(seg) {
       intent: { type: 'setRepeat', id, n },
     })),
     { label: seg.loop ? 'Loop: off' : 'Loop: on', intent: { type: 'toggleLoop', id } },
+    { label: 'Play from this section', intent: { type: 'play-section', segId: id } },
+    { label: 'Section tempo…', intent: { type: 'section-tempo', segId: id, tempo: undefined } },
     { label: 'Duplicate', intent: { type: 'duplicate', id } },
     { label: 'Rename…', intent: { type: 'rename', id, name: null } },
     { label: 'Delete', intent: { type: 'remove', id } },
   ];
+}
+
+/** Chip tempo-badge text; null when the section follows the song tempo. */
+export function tempoBadge(seg) {
+  return seg.tempo > 0 ? String(seg.tempo) : null;
 }
 
 export function createRail({ container, onIntent }) {
@@ -77,6 +84,21 @@ export function createRail({ container, onIntent }) {
       btn.textContent = action.label;
       btn.addEventListener('click', () => {
         const intent = action.intent;
+        if (intent.type === 'section-tempo') {
+          // tempo: undefined is the "needs a prompt" sentinel (like rename's name:null)
+          const raw = window.prompt(
+            'Tempo for this section (blank = follow song tempo)',
+            seg.tempo > 0 ? String(seg.tempo) : '',
+          );
+          if (raw === null) return closeMenu();
+          const trimmed = raw.trim();
+          if (!trimmed) { onIntent({ type: 'section-tempo', segId: seg.id, tempo: 0 }); return closeMenu(); }
+          const n = Number(trimmed);
+          if (Number.isInteger(n) && n >= 1 && n <= 300) {
+            onIntent({ type: 'section-tempo', segId: seg.id, tempo: n });
+          }
+          return closeMenu();
+        }
         if (intent.name === null) {
           const name = window.prompt('Section name:', seg.name);
           if (!name || !name.trim()) return closeMenu();
@@ -140,6 +162,14 @@ export function createRail({ container, onIntent }) {
       rep.className = 'sb-chip sb-rail-repeat';
       rep.textContent = `↻${seg.repeat}`;
       chip.appendChild(rep);
+    }
+    const tempo = tempoBadge(seg);
+    if (tempo) {
+      const tp = document.createElement('span');
+      tp.className = 'sb-chip sb-rail-tempo';
+      tp.textContent = tempo;
+      tp.title = `Section tempo override: ${tempo} BPM (this section only)`;
+      chip.appendChild(tp);
     }
     if (seg.loop) {
       const loop = document.createElement('span');

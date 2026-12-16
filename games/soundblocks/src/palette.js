@@ -33,6 +33,7 @@ export function createPalette({ container }) {
   let opts = null; // current open() options
   let mode = 'sound';
   let escHandler = null;
+  let scopeAllInput = null; // "apply to all sections" checkbox (existing-track flow)
 
   function close() {
     modal.hidden = true;
@@ -55,10 +56,13 @@ export function createPalette({ container }) {
     if (cb) cb(payload);
   }
 
-  // { sound, name? } — name omitted when the field is empty
+  // { sound, name?, allSections? } — callers default name to the picker label
   function soundPick(sound, name) {
     const nm = name && name.trim();
-    pick(nm ? { sound, name: nm } : { sound });
+    const payload = { sound };
+    if (nm) payload.name = nm;
+    if (scopeAllInput && scopeAllInput.checked) payload.allSections = true;
+    pick(payload);
   }
 
   // ---------- sound / track mode ----------
@@ -97,6 +101,16 @@ export function createPalette({ container }) {
       nameInput.placeholder = 'Track name (optional)';
       nameInput.setAttribute('aria-label', 'Track name');
     }
+    scopeAllInput = null;
+    let scopeLab = null;
+    if (opts && (opts.onDelete || opts.onMove)) {
+      scopeAllInput = document.createElement('input');
+      scopeAllInput.type = 'checkbox';
+      scopeLab = document.createElement('label');
+      scopeLab.className = 'sb-pal-scope';
+      scopeLab.title = 'Unchecked: this instrument applies to the current section only';
+      scopeLab.append(scopeAllInput, document.createTextNode(' Apply to all sections'));
+    }
 
     const filter = document.createElement('input');
     filter.type = 'search';
@@ -125,7 +139,7 @@ export function createPalette({ container }) {
           if (current.kind === 'drum' && current.gmKey === piece.gmKey) b.classList.add('on');
           b.addEventListener('click', () => {
             soundPick({ kind: 'drum', gmKey: piece.gmKey },
-              nameInput && nameInput.value);
+              (nameInput && nameInput.value) || piece.name);
           });
           list.append(b);
         }
@@ -150,7 +164,7 @@ export function createPalette({ container }) {
         if (current.kind !== 'drum' && current.program === p.program) b.classList.add('on');
         b.addEventListener('click', () => {
           soundPick({ kind: 'gm', program: p.program },
-            nameInput && nameInput.value);
+            (nameInput && nameInput.value) || p.name);
         });
         list.append(b);
       }
@@ -168,7 +182,63 @@ export function createPalette({ container }) {
 
     card.append(head, tabs);
     if (nameInput) card.append(nameInput);
+    if (scopeLab) card.append(scopeLab);
     card.append(filter, list);
+
+    // Existing-track editing (main passes these; absent in add-track flow):
+    // reorder + delete row under the picker.
+    if (opts && (opts.onDelete || opts.onMove)) {
+      const row = document.createElement('div');
+      row.className = 'sb-pal-actions';
+      row.style.cssText = 'display:flex;gap:8px;';
+      const moveBtn = (label, dir, tip) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'sb-pal-item';
+        b.textContent = label;
+        b.title = tip;
+        b.style.cssText = 'flex:1;min-height:44px;border:1px solid var(--sb-border, #2c2c44);';
+        const atEdge = dir === -1 ? opts.canUp === false : opts.canDown === false;
+        if (atEdge) { b.disabled = true; b.style.opacity = '0.4'; }
+        b.addEventListener('click', () => opts.onMove(dir));
+        return b;
+      };
+      if (opts.onMove) {
+        row.append(
+          moveBtn('↑ Move up', -1, 'Move this track up one row'),
+          moveBtn('↓ Move down', 1, 'Move this track down one row'),
+        );
+      }
+      if (opts.onClearSection) {
+        const clr = document.createElement('button');
+        clr.type = 'button';
+        clr.className = 'sb-pal-item';
+        clr.textContent = 'Clear from section';
+        clr.title = 'Remove this instrument from the current section only: clears its notes here and hides the row in this section';
+        clr.style.cssText = 'flex:1;min-height:44px;border:1px solid var(--sb-border, #2c2c44);';
+        clr.addEventListener('click', () => {
+          const o = opts;
+          close(); // hides the modal, then the callback runs
+          o.onClearSection();
+        });
+        row.append(clr);
+      }
+      if (opts.onDelete) {
+        const del = document.createElement('button');
+        del.type = 'button';
+        del.className = 'sb-pal-item';
+        del.textContent = '✕ Delete track';
+        del.title = 'Remove this track and all of its notes from every section';
+        del.style.cssText = 'flex:1;min-height:44px;border:1px solid #e5484d;color:#ff6b6f;';
+        del.addEventListener('click', () => {
+          const o = opts;
+          close(); // no onCancel is passed by main, so this only hides the modal
+          o.onDelete();
+        });
+        row.append(del);
+      }
+      card.append(row);
+    }
     renderTab();
   }
 

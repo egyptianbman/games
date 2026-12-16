@@ -3,10 +3,11 @@
 import { strict as assert } from 'node:assert';
 import {
   STEPS_PER_MEASURE, MAX_TRACKS, SCALES, KEY_NAMES, GM_PROGRAMS, DRUM_PIECES, TRACK_COLORS,
-  createSong, defaultSegment, addTrack, removeTrack, updateTrack,
+  createSong, defaultSegment, addTrack, removeTrack, moveTrack, updateTrack,
   insertSegment, duplicateSegment, removeSegment, moveSegment,
   setSegmentRepeat, setSegmentLoop, renameSegment, setSegmentMeasures,
-  getClip, setCell, clearClip, scalePitches, snapToScale,
+  getClip, setCell, clearClip, runLengthAt, scalePitches, snapToScale,
+  effSound, setSegSound, setSegHidden, removeTrackFromSegment,
   createHistory, serializeSong, deserializeSong,
 } from '../src/model.js';
 
@@ -105,6 +106,64 @@ assert.equal(TRACK_COLORS[0], '#ff5d8f');
   assert.equal(song.tracks.length, 2);
   removeTrack(song, 'nope'); // no-op, no throw
 }
+
+// ---------- moveTrack ----------
+{
+  const song = createSong();
+  const a = addTrack(song, { kind: 'gm', program: 48 });
+  const b = addTrack(song, { kind: 'gm', program: 32 });
+  const c = addTrack(song, { kind: 'gm', program: 0 });
+  moveTrack(song, c.id, 0);
+  jsonEq(song.tracks.map((t) => t.id), [c.id, a.id, b.id]);
+  moveTrack(song, a.id, 99); // clamped to end
+  jsonEq(song.tracks.map((t) => t.id), [c.id, b.id, a.id]);
+  moveTrack(song, 'nope', 0); // unknown id: no-op, no throw
+  jsonEq(song.tracks.map((t) => t.id), [c.id, b.id, a.id]);
+  assert.ok(Array.isArray(a.clips[song.segments[0].id]), 'clips travel with the track');
+}
+
+// ---------- cell.ramp + runLengthAt ----------
+{
+  const song = createSong();
+  const t = addTrack(song, { kind: 'gm', program: 0 });
+  const segId = song.segments[0].id;
+  const clip = getClip(song, t.id, segId);
+  setCell(song, t.id, segId, 0, { pitch: 60, velocity: 100 });
+  setCell(song, t.id, segId, 1, { pitch: 60, velocity: 100, ramp: 1 });
+  setCell(song, t.id, segId, 2, { pitch: 60, velocity: 100, ramp: 2 });
+  setCell(song, t.id, segId, 3, { pitch: 60, velocity: 100, ramp: 9 }); // invalid → dropped
+  setCell(song, t.id, segId, 4, { pitch: 62, velocity: 100 });
+  jsonEq(clip[0], { pitch: 60, velocity: 100 }); // default ramp 0 is omitted
+  assert.equal(clip[1].ramp, 1);
+  assert.equal(clip[2].ramp, 2);
+  assert.equal(clip[3].ramp, undefined);
+  assert.equal(runLengthAt(clip, 0), 4, 'run of same-pitch cells 0..3');
+  assert.equal(runLengthAt(clip, 3), 1);
+  assert.equal(runLengthAt(clip, 4), 1);
+  assert.equal(runLengthAt(clip, 5), 0, 'empty cell → 0');
+  assert.equal(runLengthAt(clip, 99), 0);
+  // ramp rides through JSON
+  const back = deserializeSong(serializeSong(song));
+  assert.equal(back.tracks[0].clips[segId][1].ramp, 1);
+  const bad = JSON.parse(serializeSong(song));
+  bad.tracks[0].clips[segId][1].ramp = 5;
+  assert.equal(deserializeSong(JSON.stringify(bad)), null, 'bad ramp rejected');
+}
+
+// ---------- per-section tempo (validation) ----------
+{
+  const song = createSong();
+  addTrack(song, { kind: 'gm', program: 0 });
+  song.segments[0].tempo = 140;
+  assert.ok(deserializeSong(serializeSong(song)), 'positive seg tempo valid');
+  song.segments[0].tempo = 0;
+  assert.ok(deserializeSong(serializeSong(song)), '0 = inherit valid');
+  delete song.segments[0].tempo;
+  assert.ok(deserializeSong(serializeSong(song)), 'absent = inherit valid');
+  song.segments[0].tempo = -1;
+  assert.equal(deserializeSong(serializeSong(song)), null, 'negative rejected');
+}
+
 {
   const song = createSong();
   for (let i = 0; i < MAX_TRACKS; i += 1) addTrack(song, { kind: 'gm', program: i % 128 });
@@ -325,6 +384,82 @@ for (const name of Object.keys(SCALES)) {
   assert.equal(deserializeSong(null), null);
   assert.equal(deserializeSong(undefined), null);
   assert.equal(deserializeSong({}), null);
+}
+
+// ---------- per-section sound overrides & visibility ----------
+{
+  const song = createSong();
+  const segA = song.segments[0];
+  jsonEq(segA.soundOverrides, {});
+  jsonEq(segA.hiddenTracks, []);
+
+  const t = addTrack(song, { kind: 'gm', program: 0 });
+  const d = addTrack(song, { kind: 'drum', gmKey: 36 });
+
+  // effSound: inherit track sound until an override exists
+  assert.equal(effSound(segA, t), t.sound);
+  const ov = { kind: 'gm', program: 40 };
+  setSegSound(song, segA.id, t.id, ov);
+  assert.equal(effSound(segA, t), ov);
+  setSegSound(song, segA.id, t.id, null); // null deletes the override
+  jsonEq(segA.soundOverrides, {});
+  assert.equal(effSound(segA, t), t.sound);
+
+  // overrides are per-segment; unknown segId is a no-op
+  const segB = insertSegment(song);
+  setSegSound(song, segA.id, t.id, ov);
+  setSegSound(song, 'ghost', t.id, ov);
+  assert.equal(effSound(segB, t), t.sound);
+
+  // setSegHidden: add + dedupe + remove
+  setSegHidden(song, segA.id, d.id, true);
+  setSegHidden(song, segA.id, d.id, true);
+  jsonEq(segA.hiddenTracks, [d.id]);
+  setSegHidden(song, segA.id, t.id, true);
+  jsonEq(segA.hiddenTracks, [d.id, t.id]);
+  setSegHidden(song, segA.id, d.id, false);
+  jsonEq(segA.hiddenTracks, [t.id]);
+  setSegHidden(song, 'ghost', t.id, false); // unknown segId no-op
+
+  // removeTrackFromSegment: clear cells in that segment + hide there
+  setCell(song, t.id, segA.id, 0, { pitch: 60, velocity: 100 });
+  setCell(song, t.id, segB.id, 0, { pitch: 60, velocity: 100 });
+  setSegHidden(song, segA.id, d.id, false);
+  removeTrackFromSegment(song, segA.id, t.id);
+  jsonEq(getClip(song, t.id, segA.id), new Array(32).fill(null));
+  jsonEq(segA.hiddenTracks, [t.id]);
+  jsonEq(getClip(song, t.id, segB.id),
+    [{ pitch: 60, velocity: 100 }, ...new Array(31).fill(null)]); // other segment untouched
+
+  // serialization carries the new fields
+  const back = deserializeSong(serializeSong(song));
+  jsonEq(back.segments[0].soundOverrides, { [t.id]: ov });
+  jsonEq(back.segments[0].hiddenTracks, [t.id]);
+
+  // legacy save (fields absent) still validates and gains defaults
+  const legacy = JSON.parse(serializeSong(song));
+  for (const s of legacy.segments) { delete s.soundOverrides; delete s.hiddenTracks; }
+  const legacyBack = deserializeSong(JSON.stringify(legacy));
+  assert.ok(legacyBack, 'legacy song validates');
+  jsonEq(legacyBack.segments.map((s) => s.soundOverrides), [{}, {}]);
+  jsonEq(legacyBack.segments.map((s) => s.hiddenTracks), [[], []]);
+
+  // malformed overrides/hidden → rejected
+  const mutate = (patch) => {
+    const s = JSON.parse(serializeSong(createSong()));
+    Object.assign(s.segments[0], patch);
+    return deserializeSong(JSON.stringify(s));
+  };
+  assert.equal(mutate({ soundOverrides: [] }), null);
+  assert.equal(mutate({ soundOverrides: 'x' }), null);
+  assert.equal(mutate({ soundOverrides: { [t.id]: { kind: 'nope' } } }), null);
+  assert.equal(mutate({ soundOverrides: { [t.id]: { kind: 'gm', program: 200 } } }), null);
+  assert.equal(mutate({ hiddenTracks: 'x' }), null);
+  assert.equal(mutate({ hiddenTracks: [1] }), null);
+  // valid drum override survives
+  const okSong = mutate({ soundOverrides: { [t.id]: { kind: 'drum', gmKey: 38 } } });
+  assert.ok(okSong);
+  jsonEq(okSong.segments[0].soundOverrides, { [t.id]: { kind: 'drum', gmKey: 38 } });
 }
 
 console.log('model.test.js: OK');

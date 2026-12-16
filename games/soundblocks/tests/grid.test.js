@@ -7,6 +7,7 @@ import {
   noteName, scalePitches, nearestScalePitch, dragPitchFrom,
   createGestureEngine, ZOOM_SIZES, STEPS_PER_MEASURE,
 } from '../src/grid.js';
+import { createPopover } from '../src/editor.js';
 import { makeSong, addTrack, setCell, melodicSong, drumSong } from './fixtures.js';
 
 // ---------- note names ----------
@@ -61,7 +62,6 @@ function harness(over = {}) {
     emit: (e) => events.push(e),
     setTimer: (fn, ms) => { const id = (tid += 1); timers.set(id, { fn, ms }); return id; },
     clearTimer: (id) => { cleared.push(id); timers.delete(id); },
-    onPan: (dx, dy) => events.push({ type: 'pan', dx, dy }),
     ...over,
   });
   return {
@@ -165,14 +165,15 @@ const move = (x, y) => ({ clientX: x, clientY: y });
   assert.deepEqual(h.events.map((e) => e.type), ['cell-open']);
 }
 
-// MOVEMENT cancels the long-press hold (drag/pan still work)
+// MOVEMENT cancels the long-press hold; a drag on EMPTY starts an add stroke
+// (the default paintAt misses → pointer left the grid → stroke cancels, no tap)
 {
   const h = harness();
   h.engine.pointerDown(down(0, 0), { trackId: 't1', segId: 's1', index: 1, cell: null, melodic: true });
   h.engine.pointerMove(move(30, 0));
   assert.equal(h.pendingTimers(), 0); // long-press timer cleared
   h.engine.pointerUp(up(30, 0));
-  assert.deepEqual(h.events.map((e) => e.type), ['pan']);
+  assert.deepEqual(h.events, []); // cancelled stroke emits nothing, no phantom tap
 }
 
 // long-press BEATS a pending remove grace (hold on lit cell cancels remove)
@@ -210,28 +211,20 @@ const move = (x, y) => ({ clientX: x, clientY: y });
   assert.equal(h.pendingTimers(), 0);
 }
 
-// vertical drag on lit melodic cell → pitch previews + ONE cell-pitch on release
+// drag on a LIT cell (any direction) → erase paint: cell-remove per entered
+// cell. Pitch slide is gone — pitch editing lives in the popover.
 {
-  const h = harness();
+  const h = harness({ paintAt: () => ({ index: 5 }) });
   const cell = { pitch: 60, velocity: 100 };
   const args = { trackId: 't1', segId: 's1', index: 2, cell, melodic: true };
   h.engine.pointerDown(down(10, 10), args);
-  h.engine.pointerMove(move(10, 5)); // 5px — below threshold, no drag
-  h.engine.pointerMove(move(10, 1)); // 9px — drag starts, no step crossed yet
-  assert.deepEqual(h.events, []);
-  h.engine.pointerMove(move(10, -22)); // 32px up → step to 62
-  h.engine.pointerMove(move(10, -54)); // 64px up → step to 64 (E4)
-  h.engine.pointerUp(up(10, -54));
-  const previews = h.events.filter((e) => e.type === 'cell-pitch-preview');
-  const commits = h.events.filter((e) => e.type === 'cell-pitch');
-  assert.ok(previews.length >= 1);
-  assert.equal(commits.length, 1);
-  assert.equal(commits[0].fromPitch, 60);
-  assert.equal(commits[0].toPitch, previews[previews.length - 1].pitch);
-  assert.equal(commits[0].x, 10); // pointer coords ride along for anchoring
-  assert.equal(commits[0].y, -54);
-  // no tap/remove side effects
-  assert.ok(!h.events.some((e) => e.type === 'cell-tap' || e.type === 'cell-remove'));
+  h.engine.pointerMove(move(42, 10)); // 32px right — past the drag threshold
+  assert.deepEqual(h.events.map((e) => [e.type, e.index]),
+    [['cell-remove', 2], ['cell-remove', 5]]);
+  h.engine.pointerMove(move(74, 10)); // deeper — already-painted cells dedupe
+  h.engine.pointerUp(up(74, 10));
+  assert.equal(h.events.length, 2); // stroke emitted everything live
+  assert.ok(!h.events.some((e) => e.type === 'cell-tap' || e.type === 'cell-pitch'));
 }
 
 // drag CANCELS a pending tap grace
@@ -249,23 +242,41 @@ const move = (x, y) => ({ clientX: x, clientY: y });
   assert.ok(!h.events.some((e) => e.type === 'cell-remove'));
 }
 
-// horizontal drag pans, emits nothing
+// drag on EMPTY cells → add paint: cell-tap per entered cell (deduped on
+// backtrack); melodic taps carry the stroke pitch
 {
-  const h = harness();
-  const cell = { pitch: 60, velocity: 100 };
-  h.engine.pointerDown(down(), { trackId: 't1', segId: 's1', index: 2, cell, melodic: true });
-  h.engine.pointerMove(move(30, 0));
-  h.engine.pointerUp(up(30, 0));
-  assert.deepEqual(h.events.map((e) => e.type), ['pan']);
+  const h = harness({ paintAt: (x) => ({ index: Math.round(x / 32) }) });
+  h.engine.pointerDown(down(0, 20), { trackId: 't1', segId: 's1', index: 0, cell: null, melodic: true, pitch: 60 });
+  h.engine.pointerMove(move(32, 20)); // enters cell 1
+  h.engine.pointerMove(move(64, 20)); // enters cell 2
+  h.engine.pointerMove(move(32, 20)); // backtrack — no duplicates
+  h.engine.pointerUp(up(32, 20));
+  assert.deepEqual(h.events.map((e) => [e.type, e.index, e.pitch]),
+    [['cell-tap', 0, 60], ['cell-tap', 1, 60], ['cell-tap', 2, 60]]);
 }
 
-// empty melodic track: drag on EMPTY cell does not pitch-drag (no cell)
+// vertical travel during an add stroke steps the stroke pitch:
+// paint-pitch {indices, fromPitch, toPitch} + audition preview per step;
+// onPitchStep fires for live DOM label/shade updates; newly entered cells
+// carry the stepped pitch
 {
-  const h = harness();
-  h.engine.pointerDown(down(0, 20), { trackId: 't1', segId: 's1', index: 2, cell: null, melodic: true });
-  h.engine.pointerMove(move(0, 0));
-  h.engine.pointerUp(up(0, 0));
-  assert.ok(!h.events.some((e) => e.type === 'cell-pitch'));
+  const hooks = [];
+  const h = harness({
+    paintAt: (x) => ({ index: Math.round(x / 32) }),
+    onPitchStep: (trackId, pitch, indices) => hooks.push([trackId, pitch, indices]),
+  });
+  h.engine.pointerDown(down(0, 0), { trackId: 't1', segId: 's1', index: 0, cell: null, melodic: true, pitch: 60 });
+  h.engine.pointerMove(move(32, 0)); // add cells 0,1 at 60
+  h.engine.pointerMove(move(32, -32)); // 32px up → stroke pitch steps to 62
+  h.engine.pointerMove(move(64, -64)); // enters cell 2 already at 64
+  h.engine.pointerUp(up(64, -64));
+  const taps = h.events.filter((e) => e.type === 'cell-tap');
+  assert.deepEqual(taps.map((e) => [e.index, e.pitch]), [[0, 60], [1, 60], [2, 64]]);
+  const pp = h.events.filter((e) => e.type === 'paint-pitch');
+  assert.deepEqual(pp.map((e) => [e.fromPitch, e.toPitch, e.indices]),
+    [[60, 62, [0, 1]], [62, 64, [0, 1]]]);
+  assert.deepEqual(hooks, [['t1', 62, [0, 1]], ['t1', 64, [0, 1]]]);
+  assert.ok(h.events.some((e) => e.type === 'cell-pitch-preview'));
 }
 
 // pointercancel drops the press (no intent on later up)
@@ -275,6 +286,59 @@ const move = (x, y) => ({ clientX: x, clientY: y });
   h.engine.pointerCancel();
   h.engine.pointerUp(up());
   assert.deepEqual(h.events, []);
+}
+
+// Shift+drag on an EMPTY cell → erase paint (not add)
+{
+  const h = harness({ paintAt: () => ({ index: 3 }) });
+  h.engine.pointerDown({ ...down(0, 0), shiftKey: true }, { trackId: 't1', segId: 's1', index: 1, cell: null, melodic: true });
+  h.engine.pointerMove(move(32, 0));
+  assert.deepEqual(h.events.map((e) => [e.type, e.index]), [['cell-remove', 1], ['cell-remove', 3]]);
+  h.engine.pointerUp(up(32, 0));
+}
+
+// paint is terminal when the pointer leaves the grid — no further emissions,
+// no tap on release
+{
+  const h = harness({ paintAt: (x) => (x < 100 ? { index: Math.round(x / 32) } : null) });
+  h.engine.pointerDown(down(0, 0), { trackId: 't1', segId: 's1', index: 0, cell: null, melodic: true });
+  h.engine.pointerMove(move(32, 0)); // add cells 0,1
+  h.engine.pointerMove(move(200, 0)); // left the grid → cancel
+  assert.deepEqual(h.events.map((e) => e.index), [0, 1]);
+  h.engine.pointerMove(move(232, 0)); // still cancelled
+  h.engine.pointerUp(up(232, 0));
+  assert.equal(h.events.length, 2);
+}
+
+// the engine passes the paint mode to paintAt: add strokes clamp to the row
+// (Y = pitch axis), erase stays strict (any exit cancels)
+{
+  const modes = [];
+  const h = harness({ paintAt: (x, y, t, mode) => { modes.push(mode); return { index: 1 }; } });
+  h.engine.pointerDown(down(0, 0), { trackId: 't1', segId: 's1', index: 0, cell: null, melodic: true, pitch: 60 });
+  h.engine.pointerMove(move(32, 0));
+  h.engine.pointerUp(up(32, 0));
+  h.engine.pointerDown(down(0, 0), { trackId: 't1', segId: 's1', index: 0, cell: { pitch: 60, velocity: 100 }, melodic: true });
+  h.engine.pointerMove(move(0, -32)); // vertical travel — erase mode
+  h.engine.pointerUp(up(0, -32));
+  assert.deepEqual(modes, ['add', 'erase']);
+}
+
+// drum add-paint: no pitch field on taps, no paint-pitch for vertical travel
+{
+  const h = harness({ paintAt: () => ({ index: 2 }) });
+  h.engine.pointerDown(down(0, 0), { trackId: 'd1', segId: 's1', index: 0, cell: null, melodic: false, pitch: 36 });
+  h.engine.pointerMove(move(0, -32));
+  h.engine.pointerUp(up(0, -32));
+  assert.deepEqual(h.events.map((e) => [e.type, e.index]), [['cell-tap', 0], ['cell-tap', 2]]);
+  assert.ok(!h.events.some((e) => e.type === 'paint-pitch' || 'pitch' in e));
+}
+
+// measure header click → play-from
+{
+  const h = harness();
+  h.engine.headerClick('s1', 16, { clientX: 5, clientY: 9 });
+  assert.deepEqual(h.events, [{ type: 'play-from', segId: 's1', step: 16, x: 5, y: 9 }]);
 }
 
 // ---------- fixtures sanity (model contract shape) ----------
@@ -296,6 +360,111 @@ const move = (x, y) => ({ clientX: x, clientY: y });
   assert.equal(drum.tracks[0].pitchCursor, drum.tracks[0].sound.gmKey);
   const extra = addTrack(makeSong({}), { kind: 'gm', program: 0 });
   assert.ok(Object.keys(extra.clips).length >= 1); // clips keyed by segId
+}
+
+// ---------- popover (stub DOM): slider/ramp payloads + centered picker ----------
+
+function stubEl(tag = 'div') {
+  const el = {
+    tagName: String(tag).toUpperCase(),
+    children: [], style: {}, dataset: {}, _attrs: {}, _handlers: {},
+    _classes: new Set(),
+    textContent: '', value: '', hidden: false, title: '', type: '',
+    min: '', max: '',
+    offsetWidth: 120, offsetHeight: 80, offsetLeft: 40, clientWidth: 200, scrollLeft: 0,
+    classList: {
+      add: (c) => el._classes.add(c),
+      remove: (c) => el._classes.delete(c),
+      contains: (c) => el._classes.has(c),
+      toggle: (c, on) => {
+        const want = on === undefined ? !el._classes.has(c) : !!on;
+        if (want) el._classes.add(c); else el._classes.delete(c);
+      },
+    },
+    setAttribute: (k, v) => { el._attrs[k] = String(v); },
+    getAttribute: (k) => el._attrs[k],
+    addEventListener: (t, fn) => { (el._handlers[t] = el._handlers[t] || []).push(fn); },
+    removeEventListener: () => {},
+    append: (...kids) => { for (const k of kids) { el.children.push(k); k.parentElement = el; } },
+    remove: () => {},
+    contains: (n) => { for (let x = n; x; x = x.parentElement) if (x === el) return true; return false; },
+    querySelectorAll: (sel) => {
+      const cls = sel.replace(/^\./, '');
+      const out = [];
+      const walk = (n) => { for (const c of n.children) { if (c._classes.has(cls)) out.push(c); walk(c); } };
+      walk(el);
+      return out;
+    },
+    querySelector: (sel) => el.querySelectorAll(sel)[0] || null,
+    fire: (t, ev = {}) => { for (const fn of (el._handlers[t] || []).slice()) fn({ target: el, ...ev }); },
+  };
+  let tc = '';
+  Object.defineProperty(el, 'textContent', {
+    get: () => tc,
+    set: (v) => { tc = String(v); if (tc === '') el.children.length = 0; },
+  });
+  Object.defineProperty(el, 'className', {
+    get: () => [...el._classes].join(' '),
+    set: (v) => { el._classes = new Set(String(v).split(/\s+/).filter(Boolean)); },
+  });
+  return el;
+}
+
+{
+  const realDoc = globalThis.document;
+  const realWin = globalThis.window;
+  globalThis.document = {
+    createElement: (t) => stubEl(t),
+    addEventListener: () => {}, removeEventListener: () => {},
+  };
+  globalThis.window = { innerWidth: 800, innerHeight: 600 };
+  try {
+    const host = stubEl();
+    const pop = createPopover({ container: host });
+    const popEl = host.children[0];
+    const applied = [];
+    pop.onApply((p) => applied.push(p));
+    const pitches = [0, 2, 4, 5, 7, 9, 11, 12, 14, 16, 17, 19, 21, 23, 24]; // C major, 2 octaves
+    pop.open({ x: 100, y: 200, kind: 'melodic', pitches, pitch: 12, velocity: 100 });
+    assert.equal(popEl.hidden, false);
+
+    // velocity slider: `input` only moves state/label; the apply fires ONCE on
+    // release (`change`) with close:false — the card stays open (reported bug)
+    const vel = popEl.querySelector('.sb-pop-vel');
+    vel.value = '80';
+    vel.fire('input');
+    assert.equal(applied.length, 0);
+    assert.equal(popEl.hidden, false);
+    vel.fire('change');
+    assert.deepEqual(applied[0], { pitch: 12, velocity: 80, ramp: 0, close: false });
+    assert.equal(popEl.hidden, false);
+
+    // ramp segmented control applies with the ramp value
+    const rampBtns = popEl.querySelectorAll('.sb-pop-ramp-btn');
+    assert.equal(rampBtns.length, 3);
+    rampBtns[1].fire('click');
+    assert.equal(applied[1].ramp, 1);
+
+    // scale keys: wrap-around window centered on the current pitch
+    const keys = popEl.querySelectorAll('.sb-pop-key');
+    assert.equal(keys.length, 13); // ~2 octaves, capped at 13
+    const onKeys = keys.filter((k) => k._classes.has('on'));
+    assert.equal(onKeys.length, 1);
+    assert.equal(onKeys[0].textContent, noteName(12));
+
+    // octave edge: pitch 0 (first list entry) still gets a full window, wrapped
+    pop.open({ x: 100, y: 200, kind: 'melodic', pitches, pitch: 0, velocity: 100 });
+    const keys2 = popEl.querySelectorAll('.sb-pop-key');
+    assert.equal(keys2.length, 13);
+    assert.ok(keys2.some((k) => k.textContent === noteName(0)));
+
+    // trash deletes and closes
+    popEl.querySelector('.sb-pop-trash').fire('click');
+    assert.equal(popEl.hidden, true);
+  } finally {
+    globalThis.document = realDoc;
+    globalThis.window = realWin;
+  }
 }
 
 console.log('grid.test.js: all assertions passed');
