@@ -5,7 +5,7 @@ import {
   MIDIBuilder, BasicMIDI, MIDI_DRUM_CHANNEL, MIDIMessageTypes,
 } from '../vendor/spessasynth/core/index.js';
 import { importMidi, exportMidi, downloadMidi } from '../src/midi.js';
-import { createSong, addTrack, setCell } from '../src/model.js';
+import { createSong, addTrack, setCell, updateTrack } from '../src/model.js';
 
 const TPQ = 480;
 const EIGHTH = TPQ / 2; // ticks per 8th note at 4/4
@@ -258,6 +258,48 @@ function buildMidi(fn) {
   assert.equal(report.rowsCreated, 0);
   assert.equal(song.segments.length, 1);
   assert.equal(song.tracks.length, 0);
+}
+
+// ---------- 10+ melodic tracks: export skips channel 9; nothing becomes drums ----------
+{
+  const song = createSong({ title: 'Wide', tempo: 120 });
+  for (let i = 0; i < 12; i += 1) {
+    const t = addTrack(song, { kind: 'gm', program: i });
+    setCell(song, t.id, song.segments[0].id, i % 32, { pitch: 60 + i, velocity: 100 });
+  }
+  const drums = addTrack(song, { kind: 'drum', gmKey: 36 });
+  setCell(song, drums.id, song.segments[0].id, 0, { pitch: 36, velocity: 100 });
+  const { bytes, warnings } = exportMidi(song);
+  assert.equal(warnings.length, 0);
+  const { song: imported } = await importMidi(bytes.buffer);
+  const melodic = imported.tracks.filter((t) => t.sound.kind !== 'drum');
+  const drumRows = imported.tracks.filter((t) => t.sound.kind === 'drum');
+  assert.equal(melodic.length, 12); // track #10 (channel 9) must not become percussion
+  assert.equal(drumRows.length, 1);
+  const pitches = melodic.flatMap((t) => Object.values(t.clips).flat())
+    .filter(Boolean).map((c) => c.pitch).sort((a, b) => a - b);
+  assert.deepEqual(pitches, [...Array(12).keys()].map((i) => 60 + i));
+}
+
+// ---------- track names + title round-trip (meta 3); duplicates uniquified ----------
+{
+  const song = createSong({ title: 'My Song', tempo: 100 });
+  const a = addTrack(song, { kind: 'gm', program: 33 });
+  updateTrack(song, a.id, { name: 'Bass' });
+  const b = addTrack(song, { kind: 'gm', program: 34 });
+  updateTrack(song, b.id, { name: 'Bass' }); // duplicate file name
+  const c = addTrack(song, { kind: 'drum', gmKey: 36 });
+  updateTrack(song, c.id, { name: 'Boom' }); // drum names don't ride (merged into one 'Drums' track)
+  setCell(song, a.id, song.segments[0].id, 0, { pitch: 72, velocity: 100 });
+  setCell(song, b.id, song.segments[0].id, 1, { pitch: 74, velocity: 100 });
+  setCell(song, c.id, song.segments[0].id, 0, { pitch: 36, velocity: 100 });
+  const { bytes } = exportMidi(song);
+  const { song: imported } = await importMidi(bytes.buffer);
+  assert.equal(imported.title, 'My Song');
+  const names = imported.tracks.map((t) => t.name);
+  assert.ok(names.includes('Bass') && names.includes('Bass 2'), JSON.stringify(names));
+  const kick = imported.tracks.find((t) => t.sound.kind === 'drum');
+  assert.equal(kick.name, 'Kick'); // piece name, not the file's 'Boom'
 }
 
 // ---------- downloadMidi: no-op outside browser (Bun), no throw ----------

@@ -75,12 +75,17 @@ const down = (x = 0, y = 0) => ({ clientX: x, clientY: y, target: {}, pointerId:
 const up = (x = 0, y = 0) => ({ clientX: x, clientY: y });
 const move = (x, y) => ({ clientX: x, clientY: y });
 
-// tap on EMPTY cell → cell-tap immediately, no timer
+// tap on EMPTY cell → cell-tap immediately; arms the double-tap-open window
 {
   const h = harness();
   h.engine.pointerDown(down(120, 240), { trackId: 't1', segId: 's1', index: 4, cell: null, melodic: true });
   h.engine.pointerUp(up(120, 240));
   assert.deepEqual(h.events, [{ type: 'cell-tap', trackId: 't1', segId: 's1', index: 4, x: 120, y: 240 }]);
+  assert.equal(h.pendingTimers(), 1); // double-tap window (long-press timer cleared on up)
+  for (const [, t] of h.timers) assert.equal(t.ms, 300);
+  const [id] = [...h.timers.keys()];
+  h.fire(id); // window expires → nothing emitted
+  assert.equal(h.events.length, 1);
   assert.equal(h.pendingTimers(), 0);
 }
 
@@ -119,7 +124,90 @@ const move = (x, y) => ({ clientX: x, clientY: y });
   h.engine.pointerUp(up());
   assert.equal(h.events.length, 1);
   assert.equal(h.events[0].type, 'cell-tap');
+  assert.equal(h.pendingTimers(), 2); // old remove-grace + new double-tap window
+}
+
+// DOUBLE-TAP on empty cell: tap adds (cell-tap), quick second tap on the now
+// lit cell OPENS the popover instead of arming remove
+{
+  const h = harness();
+  const cell = { pitch: 60, velocity: 100 };
+  h.engine.pointerDown(down(10, 10), { trackId: 't1', segId: 's1', index: 3, cell: null, melodic: true });
+  h.engine.pointerUp(up(10, 10));
+  assert.equal(h.events[0].type, 'cell-tap');
+  // second tap: cell is now lit (model updated by the consumer)
+  h.engine.pointerDown(down(10, 10), { trackId: 't1', segId: 's1', index: 3, cell, melodic: true });
+  h.engine.pointerUp(up(10, 10));
+  assert.deepEqual(h.events.map((e) => e.type), ['cell-tap', 'cell-open']);
+  assert.equal(h.pendingTimers(), 0); // no remove grace armed
+}
+
+// LONG-PRESS (≥450 ms, no movement) on ANY cell → cell-open, no tap side effects
+{
+  const h = harness();
+  const cell = { pitch: 60, velocity: 100 };
+  h.engine.pointerDown(down(30, 30), { trackId: 't1', segId: 's1', index: 6, cell, melodic: true });
   assert.equal(h.pendingTimers(), 1);
+  const [id, t] = [...h.timers.entries()][0];
+  assert.equal(t.ms, 450);
+  h.fire(id);
+  assert.deepEqual(h.events, [{ type: 'cell-open', trackId: 't1', segId: 's1', index: 6, x: 30, y: 30 }]);
+  h.engine.pointerUp(up(30, 30)); // release after the hold: no tap, no remove
+  assert.equal(h.events.length, 1);
+}
+
+// long-press on EMPTY cell also opens (consumer adds the cell on apply)
+{
+  const h = harness();
+  h.engine.pointerDown(down(), { trackId: 't1', segId: 's1', index: 1, cell: null, melodic: true });
+  const [id] = [...h.timers.keys()];
+  h.fire(id);
+  assert.deepEqual(h.events.map((e) => e.type), ['cell-open']);
+}
+
+// MOVEMENT cancels the long-press hold (drag/pan still work)
+{
+  const h = harness();
+  h.engine.pointerDown(down(0, 0), { trackId: 't1', segId: 's1', index: 1, cell: null, melodic: true });
+  h.engine.pointerMove(move(30, 0));
+  assert.equal(h.pendingTimers(), 0); // long-press timer cleared
+  h.engine.pointerUp(up(30, 0));
+  assert.deepEqual(h.events.map((e) => e.type), ['pan']);
+}
+
+// long-press BEATS a pending remove grace (hold on lit cell cancels remove)
+{
+  const h = harness();
+  const cell = { pitch: 60, velocity: 100 };
+  const args = { trackId: 't1', segId: 's1', index: 2, cell, melodic: true };
+  h.engine.pointerDown(down(), args); h.engine.pointerUp(up()); // grace armed
+  assert.equal(h.pendingTimers(), 1);
+  h.engine.pointerDown(down(5, 5), args); // hold again (long-press timer armed)
+  assert.equal(h.pendingTimers(), 2); // grace + long-press
+  const id = [...h.timers.entries()].find(([, t]) => t.ms === 450)[0];
+  h.fire(id); // long-press fires → cancelGrace + cell-open
+  assert.equal(h.pendingTimers(), 0);
+  assert.deepEqual(h.events.map((e) => e.type), ['cell-open']);
+}
+
+// RIGHT-CLICK (contextmenu) on any cell → cell-open; cancels pending remove
+{
+  const h = harness();
+  const cell = { pitch: 60, velocity: 100 };
+  const args = { trackId: 't1', segId: 's1', index: 2, cell, melodic: true };
+  h.engine.pointerDown(down(), args); h.engine.pointerUp(up()); // grace armed
+  h.engine.contextMenu({ clientX: 7, clientY: 9 }, { trackId: 't1', segId: 's1', index: 2 });
+  assert.equal(h.pendingTimers(), 0);
+  assert.deepEqual(h.events, [{ type: 'cell-open', trackId: 't1', segId: 's1', index: 2, x: 7, y: 9 }]);
+}
+
+// right/middle BUTTON pointerdown is ignored (contextmenu owns it; no phantom tap)
+{
+  const h = harness();
+  h.engine.pointerDown({ ...down(), button: 2 }, { trackId: 't1', segId: 's1', index: 2, cell: null, melodic: true });
+  h.engine.pointerUp(up());
+  assert.deepEqual(h.events, []);
+  assert.equal(h.pendingTimers(), 0);
 }
 
 // vertical drag on lit melodic cell → pitch previews + ONE cell-pitch on release

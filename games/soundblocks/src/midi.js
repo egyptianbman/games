@@ -18,7 +18,7 @@ import {
   BasicMIDI, MIDIBuilder, MIDIMessageTypes, MIDI_DRUM_CHANNEL,
 } from '../vendor/spessasynth/core/index.js';
 import {
-  createSong, addTrack, setCell, insertSegment,
+  createSong, addTrack, setCell, insertSegment, updateTrack,
   snapToScale as snapPitch, DRUM_PIECES, MAX_TRACKS,
 } from './model.js';
 
@@ -114,7 +114,7 @@ export async function importMidi(arrayBuffer, { snapToScale = false } = {}) {
   const barSteps = scanTimeSignature(midi, warnings);
 
   // Collect rows in file order (track order, first-note-on order within track).
-  const rows = []; // { kind:'melodic'|'drum', channel?, program?, gmKey?, name, notes:[{step,pitch,velocity}] }
+  const rows = []; // { kind:'melodic'|'drum', channel?, program?, src?, gmKey?, notes:[{step,pitch,velocity}] }
   const rowIndex = new Map(); // dedupe key → row
   let maxStep = 0;
 
@@ -171,7 +171,7 @@ export async function importMidi(arrayBuffer, { snapToScale = false } = {}) {
         let row = rowIndex.get(key);
         if (!row || row.kind === 'program') {
           const program = row ? row.program : 0;
-          row = { kind: 'melodic', channel, program, name: `Channel ${channel}`, notes: [] };
+          row = { kind: 'melodic', channel, program, src: ti, notes: [] };
           rowIndex.set(key, row);
           rows.push(row);
         }
@@ -189,8 +189,9 @@ export async function importMidi(arrayBuffer, { snapToScale = false } = {}) {
     warnings.push(`Kept first ${MAX_TRACKS} rows; dropped ${rows.length - MAX_TRACKS}`);
   }
 
-  // Build the song.
-  const song = createSong({ title: 'Imported MIDI', tempo, key: 0, scale: 'major' });
+  // Build the song. Track 0 is the conductor in SoundBlocks exports and
+  // carries the song title in its track-name meta.
+  const song = createSong({ title: (midi.tracks[0]?.name || '').trim() || 'Imported MIDI', tempo, key: 0, scale: 'major' });
   const chunkSteps = barSteps * 4; // 4-measure segments, file time signature
   const chunkCount = kept.some((r) => r.notes.length)
     ? Math.max(1, Math.ceil((maxStep + 1) / chunkSteps)) // keep the segment holding the last note
@@ -199,12 +200,24 @@ export async function importMidi(arrayBuffer, { snapToScale = false } = {}) {
     insertSegment(song);
   }
 
+  // Track names (meta 3) ride in the file: melodic rows take their source
+  // track's name (uniquified); drum rows keep the piece name.
+  const renameUnique = (track, raw) => {
+    const base = (raw || '').trim();
+    if (!base || base === track.name) return;
+    const taken = new Set(song.tracks.filter((t) => t !== track).map((t) => t.name));
+    let name = base;
+    for (let i = 2; taken.has(name); i += 1) name = `${base} ${i}`;
+    updateTrack(song, track.id, { name });
+  };
+
   for (const row of kept) {
     let track;
     if (row.kind === 'drum') {
       track = addTrack(song, { kind: 'drum', gmKey: row.gmKey });
     } else {
       track = addTrack(song, { kind: 'gm', program: clamp(Math.round(row.program) || 0, 0, 127) });
+      renameUnique(track, midi.tracks[row.src]?.name);
     }
     for (const seg of song.segments) {
       const pass = song.segments.indexOf(seg);
@@ -273,8 +286,11 @@ export function exportMidi(song) {
   };
 
   melodicUsed.forEach((t, i) => {
-    builder.programChange(0, i + 1, i, clamp(Math.round(t.sound.program) || 0, 0, 127));
-    emitCells(i + 1, i, (segId) => t.clips[segId]);
+    // Channel 9 is the GM drum channel — skip it so a 10th+ melodic track
+    // doesn't come back as percussion on import.
+    const ch = i < 9 ? i : i + 1;
+    builder.programChange(0, i + 1, ch, clamp(Math.round(t.sound.program) || 0, 0, 127));
+    emitCells(i + 1, ch, (segId) => t.clips[segId]);
   });
   if (hasDrums) {
     for (const t of drumTracks) {

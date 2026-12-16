@@ -22,6 +22,7 @@ function btn(label, ariaLabel, cls = 'sb-btn', onClick) {
   b.className = cls;
   b.textContent = label;
   b.setAttribute('aria-label', ariaLabel);
+  b.title = ariaLabel;
   if (onClick) b.addEventListener('click', onClick);
   return b;
 }
@@ -170,12 +171,12 @@ export function createShell({ root = document.body } = {}) {
   let keyScaleCb = null;
   keyScaleBtn.addEventListener('click', () => keyScaleCb && keyScaleCb());
 
-  const surpriseBtn = btn('🎲', 'Surprise me', 'sb-btn', null);
+  const surpriseBtn = btn('🎲', 'Surprise me — generate a random segment', 'sb-btn', null);
   let surpriseCb = null;
   surpriseBtn.addEventListener('click', () => surpriseCb && surpriseCb());
 
-  const undoBtn = btn('↩︎', 'Undo', 'sb-btn', null);
-  const redoBtn = btn('↪︎', 'Redo', 'sb-btn', null);
+  const undoBtn = btn('↩', 'Undo', 'sb-btn', null);
+  const redoBtn = btn('↪', 'Redo', 'sb-btn', null);
   undoBtn.disabled = true;
   redoBtn.disabled = true;
   let undoCb = null;
@@ -183,7 +184,7 @@ export function createShell({ root = document.body } = {}) {
   undoBtn.addEventListener('click', () => undoCb && undoCb());
   redoBtn.addEventListener('click', () => redoCb && redoCb());
 
-  const addTrackBtn = btn('＋', 'Add track', 'sb-btn', null);
+  const addTrackBtn = btn('+', 'Add track', 'sb-btn', null);
   let addTrackCb = null;
   addTrackBtn.addEventListener('click', () => addTrackCb && addTrackCb());
 
@@ -194,8 +195,8 @@ export function createShell({ root = document.body } = {}) {
   exportBtn.addEventListener('click', () => exportCb && exportCb());
   importBtn2.addEventListener('click', () => importCb && importCb());
 
-  const zoomOutBtn = btn('−', 'Zoom out', 'sb-btn', null);
-  const zoomInBtn = btn('＋', 'Zoom in', 'sb-btn', null);
+  const zoomOutBtn = btn('-', 'Zoom out', 'sb-btn', null);
+  const zoomInBtn = btn('+', 'Zoom in', 'sb-btn', null);
   let zoomCb = null;
   zoomOutBtn.addEventListener('click', () => zoomCb && zoomCb(-1));
   zoomInBtn.addEventListener('click', () => zoomCb && zoomCb(1));
@@ -291,8 +292,9 @@ export function createShell({ root = document.body } = {}) {
     toolbar: {
       setPlaying(on) {
         playing = !!on;
-        playBtn.textContent = on ? '⏸' : '▶';
+        playBtn.textContent = on ? '■' : '▶';
         playBtn.setAttribute('aria-label', on ? 'Stop' : 'Play');
+        playBtn.title = on ? 'Stop' : 'Play';
         playBtn.classList.toggle('primary', on);
       },
       setTempo(n) {
@@ -315,8 +317,8 @@ export function createShell({ root = document.body } = {}) {
       onZoom(f) { zoomCb = f; },
       setZoom(level) {
         const pct = Math.round(Math.max(0.5, Math.min(2, level)) * 100);
-        zoomOutBtn.textContent = `− ${pct}%`;
-        zoomInBtn.textContent = `＋ ${pct}%`;
+        zoomOutBtn.textContent = `- ${pct}%`;
+        zoomInBtn.textContent = `+ ${pct}%`;
       },
       onTogglePlay(f) { togglePlayCb = f; },
       onHome(f) { homeCb = f; },

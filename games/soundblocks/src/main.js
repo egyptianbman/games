@@ -243,7 +243,26 @@ function handleGridIntent(it) {
         current: track.sound.kind === 'drum'
           ? { kind: 'drum', gmKey: track.sound.gmKey }
           : { kind: 'melodic', program: track.sound.program },
-        onPick: ({ sound, name }) => edit((s) => updateTrack(s, it.trackId, name ? { sound, name } : { sound })),
+        onPick: ({ sound, name }) => {
+          const old = track.sound;
+          edit((s) => {
+            updateTrack(s, it.trackId, name ? { sound, name } : { sound });
+            // A drum track IS its piece: cells carry gmKey as pitch, so
+            // switching pieces without remapping leaves every note silent-
+            // identical ("only the icon changed"). Remap existing cells.
+            if (sound.kind === 'drum' && old.kind === 'drum' && sound.gmKey !== old.gmKey) {
+              s.segments.forEach((sg) => {
+                const clip = s.tracks.find((x) => x.id === it.trackId)?.clips[sg.id] || [];
+                clip.forEach((c, i) => {
+                  if (c) setCell(s, it.trackId, sg.id, i, { pitch: sound.gmKey, velocity: c.velocity });
+                });
+              });
+            }
+          });
+          // immediate audible confirmation of the new instrument
+          const t = trackById(it.trackId);
+          if (t) audition(t, t.sound.kind === 'drum' ? t.sound.gmKey : t.pitchCursor, 100);
+        },
       });
       grid.render(viewNow());
       break;
@@ -399,7 +418,7 @@ tb.onSurprise(() => {
   const style = STYLES[surpriseIdx % STYLES.length];
   surpriseIdx += 1;
   edit((s) => surpriseSegment(s, activeSegId, style, (Date.now() >>> 0) || 1));
-  shell.toast(`🎲 Surprise segment — ${style}`, 'info');
+  shell.toast(`Surprise segment — ${style}`, 'info');
 });
 tb.onUndo(() => {
   if (history.undo()) {

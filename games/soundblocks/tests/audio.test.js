@@ -13,6 +13,8 @@ engine.ensureContext();
 engine.scheduleNote({ channel: 0, program: 0, pitch: 60, velocity: 100, startSec: 0, durationSec: 0.2 });
 engine.setTrackVolume(0, 0.5);
 engine.setMasterVolume(0.8);
+engine.stopAll(); // silent engine: must no-op safely
+engine.stopAll(); // twice — still safe
 assert.equal(engine.now(), 0);
 engine.dispose();
 console.log('audio.test.js: OK (silent degradation without WebAudio)');

@@ -88,6 +88,7 @@ export function createPopover({ container, root } = {}) {
         b.className = 'sb-pop-key';
         b.textContent = noteName(p);
         b.setAttribute('aria-label', `Pitch ${noteName(p)}`);
+        b.title = `Set pitch ${noteName(p)}`;
         if (p === state.pitch) b.classList.add('on');
         b.addEventListener('click', () => {
           state.pitch = p;
@@ -110,6 +111,7 @@ export function createPopover({ container, root } = {}) {
     vel.value = String(state.velocity);
     vel.className = 'sb-pop-vel';
     vel.setAttribute('aria-label', 'Velocity');
+    vel.title = 'Velocity';
     vel.addEventListener('input', () => {
       state.velocity = Number(vel.value);
       velLabel.textContent = vel.value;
@@ -125,6 +127,7 @@ export function createPopover({ container, root } = {}) {
     trash.className = 'sb-pop-trash';
     trash.textContent = '🗑';
     trash.setAttribute('aria-label', 'Delete cell');
+    trash.title = 'Delete cell';
     trash.addEventListener('click', () => {
       if (trashCb) trashCb({ velocity: state.velocity });
       close();

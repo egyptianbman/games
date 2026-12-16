@@ -163,6 +163,17 @@ export async function createEngine({ onProgress } = {}) {
       applyTrackVolume(channel);
     },
 
+    /**
+     * Panic: kill all ringing voices immediately. NOTE: the core does not
+     * clear its future-event queue, so notes already scheduled within the
+     * transport's ≤HORIZON window still fire — transport.stop() clears the
+     * timer first, bounding the tail to one horizon.
+     */
+    stopAll() {
+      if (silent) return;
+      try { synth?.stopAll(true); } catch { /* already destroyed */ }
+    },
+
     /** 0..1 channel gain (applied when the channel exists; sticky until then). */
     setTrackVolume(channel, v) {
       trackVolumes.set(channel, v);

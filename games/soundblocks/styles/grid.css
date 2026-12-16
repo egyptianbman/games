@@ -158,6 +158,9 @@
   box-sizing: border-box;
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none; /* long-press opens the popover, not a callout */
 }
 
 .sb-cell.beat1 { border-left: 2px solid var(--sb-border, #2e2e44); }

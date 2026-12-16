@@ -118,6 +118,7 @@ export function createRail({ container, onIntent }) {
     chip.className = 'sb-rail-chip';
     chip.dataset.id = seg.id;
     chip.style.borderLeftColor = seg.color;
+    chip.title = `Jump to "${seg.name}" — tap to switch, drag to reorder, hold for options`;
     chip.setAttribute(
       'aria-label',
       `Section ${seg.name}, ${seg.measures} measures${seg.repeat > 1 ? `, repeat ${seg.repeat}` : ''}${seg.loop ? ', looping' : ''}`
@@ -154,6 +155,7 @@ export function createRail({ container, onIntent }) {
   function attachGestures(chip, seg, index) {
     let pressTimer = 0;
     let dragging = false;
+    let longPressed = false;
     let startX = 0;
     let startY = 0;
 
@@ -170,12 +172,16 @@ export function createRail({ container, onIntent }) {
       startX = e.clientX;
       startY = e.clientY;
       dragging = false;
+      longPressed = false;
       try { chip.setPointerCapture(e.pointerId); } catch { /* synthetic */ }
       endPress();
       pressTimer = setTimeout(() => {
         pressTimers.delete(pressTimer);
         pressTimer = 0;
-        if (!dragging && !disposed) openMenu(seg, chip.getBoundingClientRect());
+        if (!dragging && !disposed) {
+          longPressed = true;
+          openMenu(seg, chip.getBoundingClientRect());
+        }
       }, LONG_PRESS_MS);
       pressTimers.add(pressTimer);
     });
@@ -204,12 +210,18 @@ export function createRail({ container, onIntent }) {
 
     const finish = (e, cancelled) => {
       const wasDragging = dragging;
+      const wasLongPress = longPressed;
       endPress();
       dragging = false;
       chip.classList.remove('dragging');
       rail.querySelectorAll('.drop-before, .drop-after')
         .forEach((c) => c.classList.remove('drop-before', 'drop-after'));
-      if (cancelled || !wasDragging) return;
+      if (cancelled) return;
+      if (!wasDragging) {
+        // plain tap: no drag, no long-press menu → switch to this section
+        if (!wasLongPress) onIntent({ type: 'jump', segId: seg.id });
+        return;
+      }
       const dropIndex = Number(chip.dataset.dropIndex);
       delete chip.dataset.dropIndex;
       if (Number.isInteger(dropIndex) && dropIndex !== index && dropIndex !== index + 1) {
@@ -224,6 +236,11 @@ export function createRail({ container, onIntent }) {
     chip.addEventListener('pointerup', (e) => finish(e, false));
     chip.addEventListener('pointercancel', (e) => finish(e, true));
 
+    // keyboard activation (Enter/Space) — pointer taps are handled by finish()
+    chip.addEventListener('click', (e) => {
+      if (e.detail === 0) onIntent({ type: 'jump', segId: seg.id });
+    });
+
     // right-click / long-press via keyboard context menu key
     chip.addEventListener('contextmenu', (e) => {
       e.preventDefault();
@@ -235,8 +252,9 @@ export function createRail({ container, onIntent }) {
     const chip = document.createElement('button');
     chip.type = 'button';
     chip.className = 'sb-rail-chip sb-rail-insert';
-    chip.textContent = '＋';
+    chip.textContent = '+';
     chip.setAttribute('aria-label', 'Insert section');
+    chip.title = 'Insert a new section after the last one';
     chip.addEventListener('click', () => {
       const last = song && song.segments.length ? song.segments[song.segments.length - 1].id : null;
       onIntent({ type: 'insert', afterId: last });

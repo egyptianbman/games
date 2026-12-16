@@ -3,7 +3,7 @@
 // surpriseSegment uses mulberry32: deterministic given (style, seed).
 
 import {
-  createSong, addTrack, setCell, setSegmentRepeat, snapToScale, insertSegment,
+  createSong, addTrack, setCell, setSegmentRepeat, snapToScale, insertSegment, clearClip,
   SCALES, MAX_TRACKS,
 } from './model.js';
 
@@ -362,6 +362,10 @@ export function surpriseSegment(song, segId, style = 'pop', seed = 1) {
   const addedTracks = [];
   const seg = song.segments.find((s) => s.id === segId);
   if (!seg) return { addedTracks };
+
+  // Replace, not layer: wipe this segment's cells on every track first so
+  // Surprise rewrites the section instead of stacking onto old notes.
+  song.tracks.forEach((t) => clearClip(song, t.id, segId));
 
   const addIfMissing = (sound) => {
     if (song.tracks.length >= MAX_TRACKS) return null;

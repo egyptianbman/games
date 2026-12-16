@@ -3,10 +3,10 @@
 // engine's job (SpessaSynth SynthMethodOptions.time); this file only decides
 // WHICH events exist and WHEN (absolute engine.now()-timebase seconds).
 //
-// ponytail: channel map, tempo, solo/mute and track membership are rebuilt at
-// each segment PASS boundary only — mid-pass edits (added/removed track,
-// solo toggle) take effect on the next pass. Upgrading to per-tick rebuilds
-// is possible but buys nothing at 100 ms lookahead.
+// Step-cursor scheduling: each tick only enqueues steps whose start time
+// lands inside the horizon, re-reading getSong() every tick, so mid-playback
+// cell/track edits sound within ≤HORIZON. Tempo is still re-read at pass
+// boundaries only (a step grid must not shift under an in-flight pass).
 // ponytail: getSong() may be swapped mid-play (undo/load). A shorter segment
 // list makes the cursor run off the end, which stops playback cleanly; a full
 // song swap under a running transport is main.js's problem (stop, swap, play).
@@ -34,7 +34,7 @@ export function createTransport({ getSong, engine }) {
   let playing = false;
   let timer = null;
   let live = null;   // cursor: the pass currently sounding (drives position())
-  let sched = null;  // cursor: the next pass to schedule (runs ahead by HORIZON)
+  let sched = null;  // cursor: next STEP to schedule (runs ahead by HORIZON)
 
   const stepDur = (tempo) => 60 / tempo / 2;
 
@@ -56,31 +56,37 @@ export function createTransport({ getSong, engine }) {
     cur.tempo = song.tempo;
   }
 
-  function schedulePass(cur) {
+  function scheduleStep(cur) {
     const song = getSong();
     const seg = song.segments[cur.segIdx];
     const sd = stepDur(cur.tempo);
-    const steps = seg.measures * STEPS_PER_MEASURE;
+    const startSec = cur.passStart + cur.stepIndex * sd;
     const anySolo = song.tracks.some((t) => t.solo);
     song.tracks.forEach((track, i) => {
       if (track.mute || (anySolo && !track.solo)) return;
       const channel = channelFor(i, track);
       const melodic = track.sound.kind !== 'drum';
-      // Program change at every pass start — engine dedupes per channel.
-      if (melodic) {
-        engine.scheduleNote({ channel, program: track.sound.program, startSec: cur.passStart });
+      // Program change at the first step of each pass — engine dedupes per channel.
+      if (melodic && cur.stepIndex === 0) {
+        engine.scheduleNote({ channel, program: track.sound.program, startSec });
       }
-      const clip = track.clips[seg.id] || [];
-      const dur = melodic ? sd * 0.9 : sd;
-      for (let s = 0; s < steps && s < clip.length; s++) {
-        const cell = clip[s];
-        if (!cell) continue;
-        engine.scheduleNote({
-          channel, pitch: cell.pitch, velocity: cell.velocity,
-          startSec: cur.passStart + s * sd, durationSec: dur,
-        });
-      }
+      const cell = (track.clips[seg.id] || [])[cur.stepIndex];
+      if (!cell) return;
+      engine.scheduleNote({
+        channel, pitch: cell.pitch, velocity: cell.velocity,
+        startSec, durationSec: melodic ? sd * 0.9 : sd,
+      });
     });
+  }
+
+  function advanceStep(cur) {
+    const song = getSong();
+    const seg = song.segments[cur.segIdx];
+    cur.stepIndex += 1;
+    if (cur.stepIndex >= seg.measures * STEPS_PER_MEASURE) {
+      cur.stepIndex = 0;
+      advance(cur); // pass boundary: loop/repeat + tempo re-read
+    }
   }
 
   function tick() {
@@ -94,13 +100,17 @@ export function createTransport({ getSong, engine }) {
       stop();
       return;
     }
-    while (sched && sched.segIdx < song.segments.length && sched.passStart < now + HORIZON_S) {
-      schedulePass(sched);
-      advance(sched);
+    while (sched && sched.segIdx < song.segments.length) {
+      const stepStart = sched.passStart + sched.stepIndex * stepDur(sched.tempo);
+      if (stepStart >= now + HORIZON_S) break;
+      scheduleStep(sched);
+      advanceStep(sched);
     }
   }
 
   function stop() {
+    // Instant silence: kill ringing voices and the (≤HORIZON) queued tail.
+    engine.stopAll?.(); // main.js's boot-failure shim has no stopAll
     if (timer !== null) {
       clearInterval(timer);
       timer = null;
@@ -114,7 +124,9 @@ export function createTransport({ getSong, engine }) {
     const song = getSong();
     if (!song.segments.length) return;
     playing = true;
-    const cursor = () => ({ segIdx: 0, passIndex: 0, passStart: engine.now(), tempo: song.tempo });
+    const cursor = () => ({
+      segIdx: 0, passIndex: 0, stepIndex: 0, passStart: engine.now(), tempo: song.tempo,
+    });
     live = cursor();
     sched = cursor();
     timer = setInterval(tick, TICK_MS);

@@ -11,6 +11,7 @@ export const STEPS_PER_MEASURE = 8;
 export const ZOOM_SIZES = [20, 32, 48]; // 0 small · 1 medium (big) · 2 big
 const DRAG_PX = 8; // vertical travel before a pitch drag starts
 const GRACE_MS = 300; // second tap within this window opens the popover
+const LONG_PRESS_MS = 450; // hold still this long on ANY cell → popover
 const HEAD_W = 176; // sticky row-header width (kept in sync with grid.css)
 const PAD = 12;
 const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
@@ -59,10 +60,15 @@ export function dragPitchFrom(startPitch, dy, { cellSize, scalePitches: sp }) {
 }
 
 // ---------- gesture engine (pure; timers injected for tests) ----------
-// Pointer-level tap/drag conflict resolution per plan:
-//  - tap empty cell  → cell-tap immediately (on pointerup)
+// Pointer-level tap/drag/hold conflict resolution:
+//  - tap empty cell  → cell-tap immediately (on pointerup); opens a short
+//                      double-tap window during which a tap on the just-added
+//                      (now lit) cell → cell-open instead of remove
 //  - tap lit cell    → 300 ms grace → cell-remove; a second tap within the
 //                      grace window → cell-open (canceling the remove)
+//  - long-press ≥ LONG_PRESS_MS without movement on ANY cell → cell-open
+//    (canceling any pending remove grace)
+//  - contextmenu (right-click) on any cell → cell-open
 //  - vertical drag ≥ DRAG_PX on a lit melodic cell → cancel grace, start
 //                      pitch drag: cell-pitch-preview per scale-step change,
 //                      ONE cell-pitch {fromPitch, toPitch} on release
@@ -74,20 +80,36 @@ export function createGestureEngine(opts) {
     emit, setTimer, clearTimer, onPan = () => {},
   } = opts;
   let press = null;
-  let grace = null; // { trackId, index, segId, timer }
+  let grace = null; // { trackId, index, segId, timer } pending cell-remove
+  let dbl = null; // { trackId, index, timer } cell just added; next tap → open
 
   function cancelGrace() {
     if (grace) { clearTimer(grace.timer); grace = null; }
   }
+  function cancelDbl() {
+    if (dbl) { clearTimer(dbl.timer); dbl = null; }
+  }
+  function clearLong(p = press) {
+    if (p && p.longTimer != null) { clearTimer(p.longTimer); p.longTimer = null; }
+  }
 
   return {
     pointerDown(e, { trackId, segId, index, cell, melodic }) {
+      if (e.button != null && e.button !== 0) return; // right/middle → contextmenu
       press = {
         trackId, segId, index, cell, melodic,
         x: e.clientX, y: e.clientY,
         dragging: false, fromPitch: cell ? cell.pitch : null,
         curPitch: cell ? cell.pitch : null, moved: false,
+        longFired: false, longTimer: null,
       };
+      press.longTimer = setTimer(() => {
+        if (!press) return;
+        press.longFired = true;
+        cancelGrace(); // holding beats a pending remove
+        emit({ type: 'cell-open', trackId: press.trackId, segId: press.segId,
+          index: press.index, x: press.x, y: press.y });
+      }, LONG_PRESS_MS);
       const t = e.target;
       if (t && t.setPointerCapture && e.pointerId != null) {
         try { t.setPointerCapture(e.pointerId); } catch { /* synthetic events */ }
@@ -99,6 +121,7 @@ export function createGestureEngine(opts) {
       const dy = e.clientY - press.y;
       if (!press.dragging && Math.abs(dx) < DRAG_PX && Math.abs(dy) < DRAG_PX) return;
       press.moved = true;
+      clearLong(); // movement cancels the long-press hold
       if (!press.dragging && press.melodic && press.cell && Math.abs(dy) >= DRAG_PX) {
         press.dragging = true;
         cancelGrace(); // a drag cancels any pending tap grace
@@ -122,6 +145,7 @@ export function createGestureEngine(opts) {
       if (!press) return;
       const p = press;
       press = null;
+      clearLong(p);
       if (p.dragging) {
         if (p.curPitch !== p.fromPitch) {
           emit({ type: 'cell-pitch', trackId: p.trackId, segId: p.segId, index: p.index,
@@ -129,15 +153,27 @@ export function createGestureEngine(opts) {
         }
         return;
       }
-      if (p.moved) return; // pan or micro-jitter, not a tap
+      if (p.moved || p.longFired) return; // pan, jitter, or hold already opened
       const dx = e.clientX - p.x;
       const dy = e.clientY - p.y;
       if (Math.abs(dx) >= DRAG_PX || Math.abs(dy) >= DRAG_PX) return;
       if (!p.cell) {
         emit({ type: 'cell-tap', trackId: p.trackId, segId: p.segId, index: p.index, x: e.clientX, y: e.clientY });
+        // double-tap window: cell-tap ADDS the cell; a quick second tap on it
+        // should OPEN the popover, not arm the remove grace
+        cancelDbl();
+        dbl = {
+          trackId: p.trackId, index: p.index,
+          timer: setTimer(() => { dbl = null; }, GRACE_MS),
+        };
         return;
       }
       // lit cell tap
+      if (dbl && dbl.trackId === p.trackId && dbl.index === p.index) {
+        cancelDbl();
+        emit({ type: 'cell-open', trackId: p.trackId, segId: p.segId, index: p.index, x: e.clientX, y: e.clientY });
+        return;
+      }
       if (grace && grace.trackId === p.trackId && grace.index === p.index) {
         cancelGrace();
         emit({ type: 'cell-open', trackId: p.trackId, segId: p.segId, index: p.index, x: e.clientX, y: e.clientY });
@@ -152,8 +188,13 @@ export function createGestureEngine(opts) {
         }, GRACE_MS),
       };
     },
-    pointerCancel() { press = null; },
+    contextMenu(e, { trackId, segId, index }) {
+      cancelGrace();
+      emit({ type: 'cell-open', trackId, segId, index, x: e.clientX, y: e.clientY });
+    },
+    pointerCancel() { const p = press; press = null; clearLong(p); },
     cancelGrace,
+    cancelPending() { cancelGrace(); cancelDbl(); },
   };
 }
 
@@ -193,6 +234,12 @@ export function createGrid({ container, onIntent }) {
     cellsEl.addEventListener('pointermove', (e) => gestures.pointerMove(e));
     cellsEl.addEventListener('pointerup', (e) => gestures.pointerUp(e));
     cellsEl.addEventListener('pointercancel', () => gestures.pointerCancel());
+    cellsEl.addEventListener('contextmenu', (e) => {
+      const c = e.target.closest('.sb-cell');
+      if (!c) return;
+      e.preventDefault();
+      gestures.contextMenu(e, { trackId: track.id, segId, index: Number(c.dataset.i) });
+    });
   }
 
   function build() {
@@ -254,11 +301,13 @@ export function createGrid({ container, onIntent }) {
       mute.type = 'button';
       mute.textContent = 'M';
       mute.setAttribute('aria-label', `Mute ${track.name}`);
+      mute.title = `Mute ${track.name}`;
       const solo = document.createElement('button');
       solo.className = 'sb-solo';
       solo.type = 'button';
       solo.textContent = 'S';
       solo.setAttribute('aria-label', `Solo ${track.name}`);
+      solo.title = `Solo ${track.name}`;
       mute.addEventListener('click', () => onIntent({ type: 'track-mute', trackId: track.id }));
       solo.addEventListener('click', () => onIntent({ type: 'track-solo', trackId: track.id }));
       h.append(dot, name, mute, solo);
@@ -281,6 +330,7 @@ export function createGrid({ container, onIntent }) {
         if (i % STEPS_PER_MEASURE === 0) c.classList.add('beat1');
         if ((i + 1) % STEPS_PER_MEASURE === 0) c.classList.add('measure-end');
         c.setAttribute('aria-label', `${track.name}, step ${i + 1}`);
+        c.title = `${track.name}, step ${i + 1}`;
         cells.append(c);
         trackCells.push(c);
       }
@@ -304,7 +354,11 @@ export function createGrid({ container, onIntent }) {
       onPan: (dx, dy) => { scroll.scrollLeft -= dx; scroll.scrollTop -= dy; },
     });
 
-    structKey = `${song.tracks.map((t) => t.id).join(',')}|${seg.id}|${steps}|${zoom}`;
+    // NOTE: must match the key render() computes — it uses seg.measures,
+    // not steps. A mismatch made EVERY render() rebuild the whole grid,
+    // which destroyed the pointer-captured cell mid-gesture during
+    // playback (playheadTick renders every rAF) and swallowed taps.
+    structKey = `${song.tracks.map((t) => t.id).join(',')}|${seg.id}|${seg.measures}|${zoom}`;
     sync();
   }
 
@@ -400,7 +454,7 @@ export function createGrid({ container, onIntent }) {
   }
 
   function destroy() {
-    if (gestures) { gestures.cancelGrace(); gestures = null; }
+    if (gestures) { gestures.cancelPending(); gestures = null; }
     view = null;
     structKey = '';
     container.textContent = '';
