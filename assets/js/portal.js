@@ -3,7 +3,7 @@
    - Loads games/registry.json and renders the card grid
    - Creator filter chips
    - Full-viewport iframe overlay with deep link (?game=<slug>)
-   - Floating switcher pill (portal / picker / fullscreen)
+   - Switcher bar above the game (portal / picker / fullscreen)
    - Animated starfield backdrop (respects prefers-reduced-motion)
    ============================================================ */
 (function () {
@@ -315,21 +315,6 @@
     pillFullscreen.setAttribute('aria-pressed', String(fs));
   });
 
-  // Auto-hide the pill after ~2.5s without pointer activity.
-  var pillTimer = null;
-  function wakePill() {
-    pill.classList.remove('is-dim');
-    clearTimeout(pillTimer);
-    pillTimer = setTimeout(function () {
-      pill.classList.add('is-dim');
-    }, 2500);
-  }
-  ['pointermove', 'pointerdown', 'touchstart', 'keydown'].forEach(function (evt) {
-    window.addEventListener(evt, function () {
-      if (!overlay.hidden) wakePill();
-    }, { passive: true });
-  });
-
   /* ============================================================
      Overlay: open / close / deep link
      ============================================================ */
@@ -361,7 +346,6 @@
     var url = window.location.pathname + '?game=' + encodeURIComponent(slug);
     history.replaceState(null, '', url);
 
-    wakePill();
     overlay.focus({ preventScroll: true });
   }
 

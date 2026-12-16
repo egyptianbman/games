@@ -37,15 +37,13 @@
   </div>
 
   <!-- Full-viewport game overlay (hidden until a game is opened).
-       The switcher pill lives inside it so fullscreen on the overlay
-       also carries the pill, and "focus into overlay" covers both. -->
+       The switcher bar lives inside it so fullscreen on the overlay also
+       carries the bar, and "focus into overlay" covers both. -->
   <div class="overlay" id="overlay" role="dialog" aria-modal="true"
        aria-label="Game player" tabindex="-1" hidden>
-    <div class="overlay-stage" id="overlay-stage"></div>
-
     <div class="pill" id="pill" role="toolbar" aria-label="Player controls">
-      <button class="pill-btn" id="pill-portal" type="button">
-        <span aria-hidden="true">◀</span> Portal
+      <button class="pill-brand" id="pill-portal" type="button" title="Back to the game portal">
+        Vibes <span class="heart" aria-hidden="true">♥</span>
       </button>
       <label class="pill-picker">
         <span class="visually-hidden">Switch game</span>
@@ -55,6 +53,8 @@
         <span aria-hidden="true">⛶</span> <span id="pill-fullscreen-label">Full screen</span>
       </button>
     </div>
+    <div class="overlay-stage" id="overlay-stage"></div>
+
   </div>
 </body>
 </html>

@@ -374,13 +374,16 @@ button {
   inset: 0;
   z-index: 50;
   background: #000;
+  display: flex;
+  flex-direction: column;
 }
 .overlay[hidden] { display: none; }
 .overlay:focus { outline: none; }
 
 .overlay-stage {
-  position: absolute;
-  inset: 0;
+  position: relative;
+  flex: 1;
+  min-height: 0;
 }
 .overlay-stage iframe {
   display: block;
@@ -391,35 +394,42 @@ button {
   background: #000;
 }
 
-/* ---------- Floating switcher pill ---------- */
+/* ---------- Switcher bar ---------- */
+/* A dedicated row ABOVE the game, not a floating pill: a fixed pill sat on
+   top of each game's own toolbar (SoundBlocks' top nav) and swallowed
+   clicks aimed at the buttons beneath it. As a flex row inside the overlay
+   it never overlaps, and fullscreen on the overlay carries it. */
 .pill {
-  position: fixed;
-  left: 50%;
-  /* Top-center: the bottom edge belongs to the games' touch controls
-     (Solar Voyager's cluster, Ring Runner's HUD); top-center is empty in
-     both games. */
-  top: 14px;
-  transform: translateX(-50%);
-  z-index: 60;
+  flex: 0 0 auto;
   display: flex;
+  justify-content: space-between;
   align-items: center;
   gap: 0.4rem;
-  padding: 0.45rem 0.55rem;
-  border-radius: 999px;
+  padding: 0.4rem 0.55rem;
   background: var(--glass-strong);
-  border: 1px solid var(--glass-border);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-  box-shadow: 0 10px 34px rgba(0, 0, 0, 0.6);
-  transition: opacity 0.45s ease;
+  border-bottom: 1px solid var(--glass-border);
 }
 
-/* Auto-hide: dimmed after inactivity but still clickable — the first tap
-   wakes it (window pointerdown listener), hover wakes on desktop. Never
-   pointer-events:none: an untappable bar reads as broken. */
-.pill.is-dim { opacity: 0.15; }
-.pill.is-dim:hover,
-.pill.is-dim:focus-within { opacity: 1; }
+.pill-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.5rem 0.9rem;
+  border-radius: 999px;
+  font-size: 0.95rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid transparent;
+  cursor: pointer;
+}
+.pill-brand:hover {
+  background: rgba(255, 255, 255, 0.14);
+  border-color: var(--glass-border);
+}
+.pill-picker { min-width: 0; }
+.pill-picker select { max-width: 42vw; }
 
 .pill-btn {
   display: inline-flex;
