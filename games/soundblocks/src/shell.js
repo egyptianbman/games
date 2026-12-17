@@ -112,11 +112,25 @@ export function createShell({ root = document.body } = {}) {
   demosPanelEl.hidden = true;
   document.body.appendChild(demosPanelEl);
 
-  function openDemos(demos, onPlay, onRemix) {
+  // getPlayingId(demoId)→bool-ish is optional: when given, each row's Play
+  // button becomes a Play/Stop toggle reflecting which demo is previewing.
+  function openDemos(demos, onPlay, onRemix, getPlayingId) {
     demosPanelEl.textContent = '';
     const h = document.createElement('h2');
     h.textContent = 'Demo songs';
     demosPanelEl.appendChild(h);
+    const toggles = [];
+    function refreshToggles() {
+      const playingId = getPlayingId ? getPlayingId() : null;
+      for (const { demo, b } of toggles) {
+        const on = demo.id === playingId;
+        b.textContent = on ? '⏹ Stop' : '▶ Play';
+        const label = on ? `Stop ${demo.title}` : `Play ${demo.title}`;
+        b.setAttribute('aria-label', label);
+        b.title = label;
+        b.classList.toggle('primary', !on);
+      }
+    }
     for (const demo of demos) {
       const row = document.createElement('div');
       row.className = 'sb-demo-row';
@@ -124,11 +138,17 @@ export function createShell({ root = document.body } = {}) {
       t.className = 'sb-demo-title';
       t.textContent = demo.title;
       row.appendChild(t);
-      row.appendChild(btn('▶ Play', `Play ${demo.title}`, 'sb-btn primary', () => onPlay(demo.id)));
+      const playB = btn('▶ Play', `Play ${demo.title}`, 'sb-btn primary', () => {
+        // onPlay may return a promise (audio boot); refresh labels when settled
+        Promise.resolve(onPlay(demo.id)).then(refreshToggles);
+      });
+      toggles.push({ demo, b: playB });
+      row.appendChild(playB);
       row.appendChild(btn('🎛 Remix', `Remix ${demo.title}`, 'sb-btn', () => onRemix(demo.id)));
       demosPanelEl.appendChild(row);
     }
     demosPanelEl.appendChild(btn('✕ Close', 'Close demos', 'sb-btn ghost', () => closeDemos()));
+    refreshToggles();
     demosPanelEl.hidden = false;
   }
 

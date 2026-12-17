@@ -462,4 +462,38 @@ for (const name of Object.keys(SCALES)) {
   jsonEq(okSong.segments[0].soundOverrides, { [t.id]: { kind: 'drum', gmKey: 38 } });
 }
 
+
+// ---------- setCell hardening + removeTrack cleanup ----------
+{
+  const song = createSong();
+  const t = addTrack(song, { kind: 'gm', program: 0 });
+  const segId = song.segments[0].id;
+  setCell(song, t.id, segId, 0, { pitch: NaN, velocity: undefined });
+  const cell = song.tracks[0].clips[segId][0];
+  assert.equal(cell.pitch, 60, 'non-finite pitch falls back to middle C');
+  assert.equal(cell.velocity, 100, 'non-finite velocity falls back to 100');
+  assert.ok(deserializeSong(JSON.stringify(song)), 'song with NaN input stays loadable');
+}
+{
+  const song = createSong();
+  const t0 = addTrack(song, { kind: 'gm', program: 0 });
+  const t1 = addTrack(song, { kind: 'gm', program: 32 });
+  const segId = song.segments[0].id;
+  setSegHidden(song, segId, t1.id, true);
+  setSegSound(song, segId, t1.id, { kind: 'gm', program: 40 });
+  removeTrack(song, t1.id);
+  assert.equal(song.segments[0].hiddenTracks.includes(t1.id), false, 'stale hidden ids are cleaned');
+  assert.equal(song.segments[0].soundOverrides[t1.id], undefined, 'stale overrides are cleaned');
+}
+
+// ---------- extend flags in runLengthAt ----------
+{
+  const clip = [{ pitch: 60 }, { pitch: 60, extend: 1 }, { pitch: 60 }];
+  assert.equal(runLengthAt(clip, 0), 1, 'a break stops a run before it');
+  assert.equal(runLengthAt(clip, 1), 1, 'a break cell is its own note');
+  assert.equal(runLengthAt(clip, 2), 1);
+  const tied = [{ pitch: 60 }, { pitch: 60, extend: 2 }];
+  assert.equal(runLengthAt(tied, 0), 2, 'a same-pitch tie still reads as one held note');
+}
+
 console.log('model.test.js: OK');

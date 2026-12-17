@@ -80,7 +80,7 @@ const move = (x, y) => ({ clientX: x, clientY: y });
   const h = harness();
   h.engine.pointerDown(down(120, 240), { trackId: 't1', segId: 's1', index: 4, cell: null, melodic: true });
   h.engine.pointerUp(up(120, 240));
-  assert.deepEqual(h.events, [{ type: 'cell-tap', trackId: 't1', segId: 's1', index: 4, x: 120, y: 240 }]);
+  assert.deepEqual(h.events, [{ type: 'cell-tap', trackId: 't1', segId: 's1', index: 4, x: 120, y: 240, pitch: 60 }]);
   assert.equal(h.pendingTimers(), 1); // double-tap window (long-press timer cleared on up)
   for (const [, t] of h.timers) assert.equal(t.ms, 300);
   const [id] = [...h.timers.keys()];
@@ -257,8 +257,9 @@ const move = (x, y) => ({ clientX: x, clientY: y });
 
 // vertical travel during an add stroke steps the stroke pitch:
 // paint-pitch {indices, fromPitch, toPitch} + audition preview per step;
-// onPitchStep fires for live DOM label/shade updates; newly entered cells
-// carry the stepped pitch
+// onPitchStep fires for live DOM label/shade updates. Once the pitch leaves
+// the origin the stroke LOCKS to its starting cell: later moves re-pitch the
+// origin only and add no new cells.
 {
   const hooks = [];
   const h = harness({
@@ -266,17 +267,43 @@ const move = (x, y) => ({ clientX: x, clientY: y });
     onPitchStep: (trackId, pitch, indices) => hooks.push([trackId, pitch, indices]),
   });
   h.engine.pointerDown(down(0, 0), { trackId: 't1', segId: 's1', index: 0, cell: null, melodic: true, pitch: 60 });
-  h.engine.pointerMove(move(32, 0)); // add cells 0,1 at 60
-  h.engine.pointerMove(move(32, -32)); // 32px up → stroke pitch steps to 62
-  h.engine.pointerMove(move(64, -64)); // enters cell 2 already at 64
+  h.engine.pointerMove(move(32, 0)); // horizontal-only: adds cells 0,1 at 60
+  h.engine.pointerMove(move(32, -32)); // 32px up → stroke pitch steps to 62 → LOCK
+  h.engine.pointerMove(move(64, -64)); // locked: re-pitches origin only (64), no new cell
   h.engine.pointerUp(up(64, -64));
   const taps = h.events.filter((e) => e.type === 'cell-tap');
-  assert.deepEqual(taps.map((e) => [e.index, e.pitch]), [[0, 60], [1, 60], [2, 64]]);
+  assert.deepEqual(taps.map((e) => [e.index, e.pitch]), [[0, 60], [1, 60]]);
   const pp = h.events.filter((e) => e.type === 'paint-pitch');
   assert.deepEqual(pp.map((e) => [e.fromPitch, e.toPitch, e.indices]),
-    [[60, 62, [0, 1]], [62, 64, [0, 1]]]);
-  assert.deepEqual(hooks, [['t1', 62, [0, 1]], ['t1', 64, [0, 1]]]);
+    [[60, 62, [0]], [62, 64, [0]]]);
+  assert.deepEqual(hooks, [['t1', 62, [0]], ['t1', 64, [0]]]);
   assert.ok(h.events.some((e) => e.type === 'cell-pitch-preview'));
+}
+
+// the lock is sticky: returning to the origin pitch does not re-widen the
+// stroke, and horizontal moves after the lock add nothing
+{
+  const h = harness({ paintAt: (x) => ({ index: Math.round(x / 32) }) });
+  h.engine.pointerDown(down(0, 0), { trackId: 't1', segId: 's1', index: 0, cell: null, melodic: true, pitch: 60 });
+  h.engine.pointerMove(move(32, 0)); // paints 0,1 at 60
+  h.engine.pointerMove(move(32, -32)); // pitch leaves origin → lock
+  h.engine.pointerMove(move(64, -32)); // horizontal after lock: no new cells
+  h.engine.pointerMove(move(32, 0)); // back to origin pitch: still locked
+  h.engine.pointerMove(move(96, 0)); // still no new cells
+  h.engine.pointerUp(up(96, 0));
+  assert.deepEqual(h.events.filter((e) => e.type === 'cell-tap').map((e) => e.index), [0, 1]);
+}
+
+// add strokes never touch notes that were ALREADY lit (foreign): entered
+// foreign cells are not tapped and never join the stroke's painted set
+{
+  const h = harness({ paintAt: (x) => ({ index: Math.round(x / 32), lit: Math.round(x / 32) >= 2 }) });
+  h.engine.pointerDown(down(0, 0), { trackId: 't1', segId: 's1', index: 0, cell: null, melodic: true, pitch: 60 });
+  h.engine.pointerMove(move(32, 0)); // cells 0,1 empty → both tapped
+  h.engine.pointerMove(move(64, 0)); // cell 2 pre-lit → foreign, skipped
+  h.engine.pointerMove(move(96, 0)); // cell 3 pre-lit → skipped
+  h.engine.pointerUp(up(96, 0));
+  assert.deepEqual(h.events.map((e) => [e.type, e.index]), [['cell-tap', 0], ['cell-tap', 1]]);
 }
 
 // pointercancel drops the press (no intent on later up)
@@ -436,14 +463,27 @@ function stubEl(tag = 'div') {
     assert.equal(applied.length, 0);
     assert.equal(popEl.hidden, false);
     vel.fire('change');
-    assert.deepEqual(applied[0], { pitch: 12, velocity: 80, ramp: 0, close: false });
+    assert.deepEqual(applied[0], { pitch: 12, velocity: 80, ramp: 0, extend: 0, close: false });
     assert.equal(popEl.hidden, false);
 
-    // ramp segmented control applies with the ramp value
-    const rampBtns = popEl.querySelectorAll('.sb-pop-ramp-btn');
-    assert.equal(rampBtns.length, 3);
+    // segmented controls: 3 ramp + 3 extend buttons; both apply live (close:false)
+    const segBtns = popEl.querySelectorAll('.sb-pop-ramp-btn');
+    assert.equal(segBtns.length, 6);
+    const rampBtns = segBtns.slice(0, 3);
     rampBtns[1].fire('click');
-    assert.equal(applied[1].ramp, 1);
+    assert.deepEqual(applied[1], { pitch: 12, velocity: 80, ramp: 1, extend: 0, close: false });
+    assert.equal(popEl.hidden, false);
+
+    // extend: off / break ⊘ / tie ⌒ — tie applies live and stays highlighted
+    const extBtns = segBtns.slice(3);
+    extBtns[2].fire('click');
+    assert.deepEqual(applied[2], { pitch: 12, velocity: 80, ramp: 1, extend: 2, close: false });
+    assert.equal(popEl.hidden, false);
+    assert.ok(extBtns[2]._classes.has('on'));
+
+    // extend round-trips on reopen
+    pop.open({ x: 100, y: 200, kind: 'melodic', pitches, pitch: 12, velocity: 100, extend: 1 });
+    assert.ok(popEl.querySelectorAll('.sb-pop-ramp-btn').slice(3)[1]._classes.has('on')); // break
 
     // scale keys: wrap-around window centered on the current pitch
     const keys = popEl.querySelectorAll('.sb-pop-key');
@@ -457,6 +497,13 @@ function stubEl(tag = 'div') {
     const keys2 = popEl.querySelectorAll('.sb-pop-key');
     assert.equal(keys2.length, 13);
     assert.ok(keys2.some((k) => k.textContent === noteName(0)));
+
+    // off-scale pitch (key changed under an open cell): the NEAREST on-scale
+    // key lights so the strip always shows where the note sits
+    pop.open({ x: 100, y: 200, kind: 'melodic', pitches, pitch: 13, velocity: 100 }); // C#, off C major
+    const onOff = popEl.querySelectorAll('.sb-pop-key').filter((k) => k._classes.has('on'));
+    assert.equal(onOff.length, 1);
+    assert.equal(onOff[0].textContent, noteName(12)); // nearest: C4 (tie → lower)
 
     // trash deletes and closes
     popEl.querySelector('.sb-pop-trash').fire('click');

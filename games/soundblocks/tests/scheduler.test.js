@@ -82,7 +82,8 @@ withFakeTimers((tick) => {
   engine.advance(6.1); // now 8.05
   tick();
   assert.deepEqual(notesOf(engine.events).map((e) => e.startSec), [0, 2.0, 8.0]);
-  assert.equal(programOf(engine.events).length, 2); // re-sent at each pass start
+  assert.ok(programOf(engine.events).every((e) => e.program === 5),
+    'program events carry the song program (engine dedupes per channel)');
   tr.stop();
   assert.equal(tr.isPlaying, false);
   assert.equal(tr.position(), null);
@@ -262,8 +263,11 @@ withFakeTimers((tick) => {
   tick();
   // step 1's note (0.25 s) is enqueued during the catch-up tick at 8.01
   assert.deepEqual(notesOf(engine.events).map((e) => e.startSec), [0, 0.25, 8, 8.125]);
-  // exactly one program change per pass, at that pass's first step
-  assert.deepEqual(programOf(engine.events).map((e) => e.startSec), [0, 8]);
+  // program events fire per melodic step (engine dedupes per channel);
+  // each pass must still open with one at its first step
+  const passStarts = programOf(engine.events).map((e) => e.startSec);
+  assert.ok(passStarts.includes(0) && passStarts.includes(8),
+    'each pass begins with a program change');
   tr.stop();
 });
 
@@ -439,7 +443,115 @@ withFakeTimers((tick) => {
   // segment B: override program 40, drum audible again
   assert.deepEqual(notesOf(engine.events).map((e) => [e.startSec, e.channel, e.pitch]),
     [[0, 0, 60], [8, 0, 60], [8, 9, 36]]);
-  assert.deepEqual(programOf(engine.events).map((e) => e.program), [5, 40]);
+  const progs = programOf(engine.events).map((e) => e.program);
+  assert.ok(progs.slice(0, -1).every((p) => p === 5) && progs.at(-1) === 40,
+    'segment B override takes over at its pass start');
+  tr.stop();
+});
+
+
+// ── legato runs skip only their own channel: other tracks keep sounding ──
+withFakeTimers((tick) => {
+  const song = fixture({ tracks: [
+    { kind: 'gm', program: 0, cells: { 0: [60, 100], 1: [60, 100], 2: [60, 100] } },
+    { kind: 'gm', program: 32, cells: { 1: [62, 100], 3: [64, 100] } },
+  ] });
+  const engine = fakeEngine();
+  const tr = createTransport({ getSong: () => song, engine });
+  tr.play();
+  tick();
+  engine.advance(0.25); tick();
+  engine.advance(0.25); tick();
+  engine.advance(0.25); tick();
+  const pitches = notesOf(engine.events).map((e) => e.pitch);
+  assert.ok(pitches.includes(60) && pitches.includes(62) && pitches.includes(64),
+    'other tracks sound under a legato run on one track');
+  assert.equal(pitches.filter((p) => p === 60).length, 1, 'the run still merges into one note');
+  tr.stop();
+});
+
+// ── per-section drum override: melodic track gets the drum channel, no program ──
+withFakeTimers((tick) => {
+  const song = fixture({ tracks: [{ kind: 'gm', program: 0, cells: { 0: [36, 100] } }] });
+  setSegSound(song, song.segments[0].id, song.tracks[0].id, { kind: 'drum', gmKey: 36 });
+  const engine = fakeEngine();
+  const tr = createTransport({ getSong: () => song, engine });
+  tr.play();
+  tick();
+  assert.equal(programOf(engine.events).length, 0, 'drum override sends no program change');
+  assert.equal(notesOf(engine.events)[0].channel, 9, 'drum override routes to percussion channel');
+  tr.stop();
+});
+
+// ── per-section melodic override on a drum track: own channel + program change ──
+withFakeTimers((tick) => {
+  const song = fixture({ tracks: [{ kind: 'drum', gmKey: 38, cells: { 0: [60, 100] } }] });
+  setSegSound(song, song.segments[0].id, song.tracks[0].id, { kind: 'gm', program: 40 });
+  const engine = fakeEngine();
+  const tr = createTransport({ getSong: () => song, engine });
+  tr.play();
+  tick();
+  assert.equal(programOf(engine.events)[0].program, 40);
+  assert.equal(notesOf(engine.events)[0].channel, 0, 'melodic override leaves channel 9');
+  tr.stop();
+});
+
+// ── play from mid-pass: the first pass still gets its program change ──
+withFakeTimers((tick) => {
+  const song = fixture({ segments: 2, tracks: [{ kind: 'gm', program: 40, cells: { 2: [60, 100] } }] });
+  const engine = fakeEngine();
+  const tr = createTransport({ getSong: () => song, engine });
+  tr.play({ segId: song.segments[1].id, step: 2 });
+  tick();
+  assert.equal(programOf(engine.events)[0].program, 40);
+  tr.stop();
+});
+
+// ── song swap under a running transport (undo) clears open ramp windows ──
+withFakeTimers((tick) => {
+  let song = fixture({ tracks: [{ kind: 'gm', program: 0, cells: { 0: [60, 100], 1: [62, 100], 2: [64, 100] } }] });
+  setCell(song, song.tracks[0].id, song.segments[0].id, 0, { pitch: 60, velocity: 100, ramp: 1 });
+  const engine = fakeEngine();
+  const tr = createTransport({ getSong: () => song, engine });
+  tr.play();
+  tick();
+  engine.advance(0.25); tick();
+  assert.deepEqual(notesOf(engine.events).map((e) => e.velocity), [25, 50],
+    'ramp window scales the first two notes');
+  song = fixture({ tracks: [{ kind: 'gm', program: 0, cells: { 0: [60, 100], 1: [62, 100], 2: [64, 100] } }] });
+  engine.advance(0.25); tick();
+  assert.equal(notesOf(engine.events)[2].velocity, 100, 'swapped song carries no stale ramp window');
+  tr.stop();
+});
+
+// ── extend flags: break splits same-pitch cells, tie holds the previous note ──
+withFakeTimers((tick) => {
+  const song = fixture({ tracks: [{ kind: 'gm', program: 0, cells: { 0: [60, 100], 1: [60, 100], 2: [60, 100], 3: [60, 100] } }] });
+  setCell(song, song.tracks[0].id, song.segments[0].id, 1, { pitch: 60, velocity: 100, extend: 1 });
+  const engine = fakeEngine();
+  const tr = createTransport({ getSong: () => song, engine });
+  tr.play();
+  tick();
+  engine.advance(0.25); tick();
+  engine.advance(0.25); tick();
+  engine.advance(0.25); tick();
+  // 0 standalone (break stops the merge), 1 standalone, 2-3 merged
+  assert.equal(notesOf(engine.events).length, 3, 'break splits the run into 0 | 1 | 2-3');
+  tr.stop();
+});
+
+withFakeTimers((tick) => {
+  const song = fixture({ tracks: [{ kind: 'gm', program: 0, cells: { 0: [60, 100], 1: [72, 100] } }] });
+  setCell(song, song.tracks[0].id, song.segments[0].id, 1, { pitch: 72, velocity: 100, extend: 2 });
+  const engine = fakeEngine();
+  const tr = createTransport({ getSong: () => song, engine });
+  tr.play();
+  tick();
+  engine.advance(0.25); tick(); // tie step: no trigger
+  engine.advance(0.25); tick();
+  const ns = notesOf(engine.events);
+  assert.equal(ns.length, 1, 'a tie triggers no new note');
+  assert.equal(ns[0].durationSec, 0.5, 'the tie holds the previous note through the step');
   tr.stop();
 });
 

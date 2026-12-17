@@ -108,6 +108,7 @@ export async function createEngine({ onProgress } = {}) {
   const silent = !synth;
 
   const lastProgram = new Map();  // channel → program last sent (dedupe)
+  const lastBank = new Map();  // channel → {msb,lsb} bank-select last sent (dedupe)
   const trackVolumes = new Map(); // channel → desired 0..1 gain
 
   function applyTrackVolume(channel) {
@@ -149,9 +150,19 @@ export async function createEngine({ onProgress } = {}) {
      * program is deduped per channel: sent only when it differs from the last
      * program sent on that channel.
      */
-    scheduleNote({ channel, program, pitch, velocity, startSec, durationSec }) {
+    scheduleNote({ channel, program, pitch, velocity, startSec, durationSec, bank }) {
       if (silent) return;
       const timeOpts = { time: startSec };
+      const b = bank || { msb: 0, lsb: 0 };
+      const prevBank = lastBank.get(channel);
+      if (!prevBank || prevBank.msb !== b.msb || prevBank.lsb !== b.lsb) {
+        lastBank.set(channel, bank || null);
+        lastProgram.delete(channel); // a program change must follow any bank switch
+        if (bank || prevBank) { // never-banked channels skip the one-time 0,0 reset
+          synth.sendMessage?.([0xb0 | channel, 0, b.msb], undefined, timeOpts);
+          synth.sendMessage?.([0xb0 | channel, 32, b.lsb], undefined, timeOpts);
+        }
+      }
       if (program !== undefined && program !== null
           && lastProgram.get(channel) !== program) {
         lastProgram.set(channel, program);

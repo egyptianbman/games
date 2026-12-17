@@ -142,6 +142,40 @@
   color: #06060e;
 }
 
+/* section-hidden stub: thin dimmed row — the rowhead stays (label + Show),
+   the cell surface collapses. Show reverses setSegHidden. */
+.sb-row.stub {
+  opacity: 0.55;
+}
+.sb-row.stub .sb-cells {
+  display: none;
+}
+.sb-row.stub .sb-mute,
+.sb-row.stub .sb-solo {
+  display: none;
+}
+.sb-row.stub .sb-rowhead {
+  height: 24px;
+}
+.sb-row.stub .sb-trackname {
+  font-size: 11px;
+}
+.sb-show {
+  flex: none;
+  padding: 2px 8px;
+  border: 1px solid var(--sb-border, #262638);
+  border-radius: 6px;
+  background: var(--sb-panel-2, #1a1a2b);
+  color: var(--sb-muted, #8888aa);
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.sb-show:hover {
+  color: var(--sb-text, #eaeaff);
+  border-color: var(--sb-accent, #4dc9ff);
+}
+
 /* cells */
 .sb-cells {
   display: flex;
@@ -167,6 +201,7 @@
   user-select: none;
   -webkit-user-select: none;
   -webkit-touch-callout: none; /* long-press opens the popover, not a callout */
+  position: relative; /* anchors the extend markers */
 }
 
 .sb-cell.beat1 { border-left: 2px solid var(--sb-border, #2e2e44); }
@@ -175,6 +210,22 @@
 .sb-cell.lit {
   box-shadow: 0 0 8px var(--sb-glow, rgba(255, 255, 255, 0.35));
 }
+
+/* extend markers: ⊘ break (own note, runs stop) · ⌒ tie (held, no trigger) */
+.sb-cell.brk::after,
+.sb-cell.tie::after {
+  position: absolute;
+  top: 1px;
+  right: 2px;
+  font-size: max(7px, calc(var(--cell-size) * 0.26));
+  font-weight: 400;
+  line-height: 1;
+  color: #06060e;
+  opacity: 0.85;
+  pointer-events: none;
+}
+.sb-cell.brk::after { content: '⊘'; }
+.sb-cell.tie::after { content: '⌒'; }
 
 .sb-cell.selected {
   outline: 2px solid var(--sb-accent, #4dc9ff);

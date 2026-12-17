@@ -99,6 +99,10 @@ export function removeTrack(song, id) {
   if (i === -1) return;
   const [track] = song.tracks.splice(i, 1);
   delete track.clips; // clips were per-segment; object goes away with the track
+  for (const seg of song.segments) {
+    if (seg.soundOverrides) delete seg.soundOverrides[id];
+    if (seg.hiddenTracks) seg.hiddenTracks = seg.hiddenTracks.filter((x) => x !== id);
+  }
 }
 
 export function moveTrack(song, id, toIndex) {
@@ -231,10 +235,15 @@ export function setCell(song, trackId, segId, index, cell) {
   const clip = track?.clips?.[segId];
   if (!clip || !Number.isInteger(index) || index < 0 || index >= clip.length) return;
   clip[index] = cell == null ? null : (() => {
-    const c = { pitch: clamp(Math.round(cell.pitch), 0, 127), velocity: clamp(Math.round(cell.velocity), 1, 127) };
+    const v = Number(cell.velocity);
+    const p = Number(cell.pitch);
+    const c = { pitch: Number.isFinite(p) ? clamp(Math.round(p), 0, 127) : 60, velocity: Number.isFinite(v) ? clamp(Math.round(v), 1, 127) : 100 };
     // ramp: 1 crescendo · 2 decrescendo — stored only when set (0 = absent)
     // so legacy saves and MIDI round-trips keep the {pitch, velocity} shape.
     if (cell.ramp === 1 || cell.ramp === 2) c.ramp = cell.ramp;
+    // extend: 1 = break (own note, stops any run) · 2 = tie (no new trigger;
+    // the previous note is held through this step). Playback-only, like ramp.
+    if (cell.extend === 1 || cell.extend === 2) c.extend = cell.extend;
     return c;
   })();
 }
@@ -244,8 +253,10 @@ export function setCell(song, trackId, segId, index, cell) {
 export function runLengthAt(clip, index) {
   const cell = clip[index];
   if (!cell) return 0;
+  if (cell.extend === 1) return 1; // break: its own note, never merged
   let n = 1;
-  while (clip[index + n] && clip[index + n].pitch === cell.pitch) n += 1;
+  while (clip[index + n] && clip[index + n].pitch === cell.pitch
+    && clip[index + n].extend !== 1) n += 1;
   return n;
 }
 
@@ -331,13 +342,17 @@ function isCells(v) {
     c === null || (typeof c === 'object' && c !== null
       && Number.isInteger(c.pitch) && c.pitch >= 0 && c.pitch <= 127
       && Number.isInteger(c.velocity) && c.velocity >= 1 && c.velocity <= 127
-      && (c.ramp === undefined || c.ramp === 0 || c.ramp === 1 || c.ramp === 2)));
+      && (c.ramp === undefined || c.ramp === 0 || c.ramp === 1 || c.ramp === 2)
+      && (c.extend === undefined || c.extend === 1 || c.extend === 2)));
 }
 
 function isSound(sound) {
   if (!sound || typeof sound !== 'object' || Array.isArray(sound)) return false;
   if (sound.kind === 'drum') return Number.isInteger(sound.gmKey);
-  if (sound.kind === 'gm') return Number.isInteger(sound.program) && sound.program >= 0 && sound.program <= 127;
+  if (sound.kind === 'gm') return Number.isInteger(sound.program) && sound.program >= 0 && sound.program <= 127
+    && (sound.bank === undefined
+      || (Number.isInteger(sound.bank.msb) && sound.bank.msb >= 0 && sound.bank.msb <= 16383
+        && Number.isInteger(sound.bank.lsb) && sound.bank.lsb >= 0 && sound.bank.lsb <= 16383));
   return false;
 }
 

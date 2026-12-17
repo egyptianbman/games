@@ -4,12 +4,12 @@ import {
   createSong, createHistory, addTrack, updateTrack, removeTrack, moveTrack,
   insertSegment, duplicateSegment, removeSegment, moveSegment,
   setSegmentRepeat, setSegmentLoop, renameSegment, setSegmentMeasures,
-  setCell, runLengthAt, scalePitches, MAX_TRACKS, setSegSound, removeTrackFromSegment, effSound,
+  setCell, runLengthAt, scalePitches, MAX_TRACKS, setSegSound, setSegHidden, removeTrackFromSegment, effSound, deserializeSong,
 } from './model.js';
 import {
   saveAutosave, loadAutosave, saveSlot, loadSlot, deleteSlot,
 } from './storage.js';
-import { DEMOS, STYLES, surpriseSegment } from './presets.js';
+import { DEMOS, surpriseSegment } from './presets.js';
 import { createEngine } from './audio.js';
 import { createTransport, channelFor } from './scheduler.js';
 import { createGrid } from './grid.js';
@@ -85,7 +85,6 @@ let history = createHistory(createSong());
 let activeSegId = history.song.activeSegmentId;
 let selection = null; // {trackId, index|null} | null — last tapped cell/row
 let zoom = 1; // 0 small · 1 medium · 2 big
-let surpriseIdx = 0;
 
 // Transport song source; demo previews swap it, the editor is the default.
 const editorSong = () => history.song;
@@ -145,7 +144,7 @@ function playheadTick() {
   }
   const pos = transport.position();
   grid.render({ song: history.song, activeSegmentId: activeSegId, selection, playhead: pos });
-  if (pos && pos.index !== lastIdx) {
+  if (pos && pos.segmentId === activeSegId && pos.index !== lastIdx) {
     lastIdx = pos.index;
     grid.scrollToIndex(pos.index, { follow: true });
   }
@@ -172,8 +171,9 @@ function audition(track, pitch, velocity, durSec) {
   const eff = seg ? effSound(seg, track) : track.sound;
   const melodic = eff.kind !== 'drum';
   engine.scheduleNote({
-    channel: channelFor(idx, track),
+    channel: channelFor(idx, { sound: eff }),
     program: melodic ? eff.program : undefined,
+    bank: melodic ? eff.bank : undefined,
     pitch,
     velocity,
     startSec: engine.now(),
@@ -248,7 +248,7 @@ function handleGridIntent(it) {
         const t = s.tracks.find((x) => x.id === it.trackId);
         (it.indices || []).forEach((i) => {
           const c = t?.clips[it.segId]?.[i];
-          if (c) setCell(s, it.trackId, it.segId, i, { pitch: it.toPitch, velocity: c.velocity, ramp: c.ramp });
+          if (c) setCell(s, it.trackId, it.segId, i, { pitch: it.toPitch, velocity: c.velocity, ramp: c.ramp, extend: c.extend });
         });
         if (t) t.pitchCursor = it.toPitch;
       });
@@ -271,7 +271,13 @@ function handleGridIntent(it) {
         pitch: cell ? cell.pitch : track.pitchCursor,
         velocity: cell ? cell.velocity : 100,
         ramp: cell?.ramp ?? 0,
+        extend: cell?.extend ?? 0,
       });
+      grid.render(viewNow());
+      break;
+    }
+    case 'track-unhide': {
+      edit((s) => setSegHidden(s, it.segId, it.trackId, false));
       grid.render(viewNow());
       break;
     }
@@ -289,7 +295,7 @@ function handleGridIntent(it) {
           const eff = sg ? effSound(sg, track) : track.sound;
           return eff.kind === 'drum'
             ? { kind: 'drum', gmKey: eff.gmKey }
-            : { kind: 'melodic', program: eff.program };
+            : { kind: 'melodic', program: eff.program, bank: eff.bank };
         })(),
         onPick: ({ sound, name, allSections }) => {
           const seg = history.song.segments.find((x) => x.id === activeSegId);
@@ -297,9 +303,13 @@ function handleGridIntent(it) {
           edit((s) => {
             if (allSections) {
               updateTrack(s, it.trackId, name ? { sound, name } : { sound });
-              s.segments.forEach((sg) => setSegSound(s, sg.id, it.trackId, null));
+              s.segments.forEach((sg) => {
+                setSegSound(s, sg.id, it.trackId, null);
+                setSegHidden(s, sg.id, it.trackId, false); // "all sections" means visible everywhere
+              });
             } else {
               setSegSound(s, activeSegId, it.trackId, sound);
+              setSegHidden(s, activeSegId, it.trackId, false); // giving a section a sound re-shows it
             }
             // A drum track IS its piece: cells carry gmKey as pitch, so
             // switching pieces without remapping leaves every note silent-
@@ -363,14 +373,14 @@ function handleGridIntent(it) {
 }
 
 // ---------- popover apply/trash ----------
-popover.onApply(({ pitch, velocity, ramp, close }) => {
+popover.onApply(({ pitch, velocity, ramp, extend, close }) => {
   if (!popTarget) return;
   const { trackId, segId, index } = popTarget;
   const track = trackById(trackId);
   const p = pitch ?? (track ? track.pitchCursor : 60);
   const v = velocity ?? 100;
   edit((s) => {
-    setCell(s, trackId, segId, index, { pitch: p, velocity: v, ramp });
+    setCell(s, trackId, segId, index, { pitch: p, velocity: v, ramp, extend });
     const t = s.tracks.find((x) => x.id === trackId);
     if (t && t.sound.kind !== 'drum') t.pitchCursor = p;
   });
@@ -478,23 +488,50 @@ function endPreview() {
   }
 }
 
-function playDemo(demoId) {
+// Which demo is previewing (null = none). Panel stays open during preview;
+// the shell asks via the getter passed to demosPanel.open below.
+let previewDemoId = null;
+
+function isPreviewing(demoId) {
+  return transport.isPlaying && songProvider !== editorSong && previewDemoId === demoId;
+}
+
+async function playDemo(demoId) {
+  if (isPreviewing(demoId)) {
+    // pressing Play on the already-playing demo stops it
+    transport.stop();
+    stopPlayhead();
+    shell.toolbar.setPlaying(false);
+    endPreview();
+    previewDemoId = null;
+    return;
+  }
   const demo = DEMOS.find((d) => d.id === demoId);
   if (!demo) return;
-  shell.demosPanel.close();
+  if (transport.isPlaying) {
+    transport.stop(); // demo B while demo A previews: stop A first
+    stopPlayhead();
+  }
   previewSong = demo.build();
+  previewDemoId = demoId;
   songProvider = () => previewSong;
-  togglePlay(); // stays on the title screen until stopped
+  return togglePlay(); // panel stays open; shell refreshes the toggle labels
 }
 
 function remixDemo(demoId) {
   const demo = DEMOS.find((d) => d.id === demoId);
   if (!demo) return;
   shell.demosPanel.close();
-  loadSong(demo.build());
+  loadSong(demo.build()); // loadSong stops the transport and ends the preview
 }
 
 function loadSong(song) {
+  if (transport.isPlaying) {
+    transport.stop();
+    stopPlayhead();
+    shell.toolbar.setPlaying(false);
+  }
+  endPreview(); // a title-screen demo must not leak into the editor song
   history = createHistory(song);
   activeSegId = song.activeSegmentId;
   selection = null;
@@ -516,10 +553,9 @@ tb.onKeyScale(() => {
 });
 tb.onSurprise(() => {
   if (!activeSegId) return;
-  const style = STYLES[surpriseIdx % STYLES.length];
-  surpriseIdx += 1;
-  edit((s) => surpriseSegment(s, activeSegId, style, (Date.now() >>> 0) || 1));
-  shell.toast(`Surprise segment — ${style}`, 'info');
+  let used;
+  edit((s) => { used = surpriseSegment(s, activeSegId, undefined, (Date.now() >>> 0) || 1); });
+  shell.toast(`Surprise segment — ${used || 'random'}`, 'info');
 });
 tb.onUndo(() => {
   if (history.undo()) {
@@ -597,6 +633,11 @@ function pickMidi() {
       (report.warnings || []).forEach((w) => shell.toast(w, 'warn'));
       if (report.truncated) shell.toast(`Too many rows — kept the first ${MAX_TRACKS}`, 'warn');
       // Replace through history so Ctrl+Z restores the previous song.
+      if (transport.isPlaying) {
+        transport.stop();
+        stopPlayhead();
+        shell.toolbar.setPlaying(false);
+      }
       edit((s) => Object.assign(s, imported));
       activeSegId = history.song.activeSegmentId;
       selection = null;
@@ -614,21 +655,24 @@ function pickMidi() {
 // ---------- title screen ----------
 shell.titleButtons.onNew(() => loadSong(createSong()));
 shell.titleButtons.onContinue(() => {
-  const song = loadAutosave();
+  const song = deserializeSong(loadAutosave());
   if (!song) {
     shell.toast('Nothing saved yet — press New to start', 'info');
     return;
   }
   loadSong(song);
 });
-shell.titleButtons.onDemos(() => shell.demosPanel.open(DEMOS, playDemo, remixDemo));
+shell.titleButtons.onDemos(() => shell.demosPanel.open(
+  DEMOS, playDemo, remixDemo,
+  () => (transport.isPlaying && songProvider !== editorSong ? previewDemoId : null),
+));
 shell.titleButtons.onImport(() => pickMidi());
 shell.titleButtons.onSlot((action, n) => {
   if (action === 'save') {
     saveSlot(n, history.song);
     shell.toast(`Saved to slot ${n}`, 'info');
   } else if (action === 'load') {
-    const song = loadSlot(n);
+    const song = deserializeSong(loadSlot(n));
     if (!song) {
       shell.toast(`Slot ${n} is empty`, 'warn');
       return;
@@ -680,6 +724,14 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
+/** Next/prev row index that is not hidden in the active segment. */
+function stepRow(song, seg, row, dir) {
+  const hidden = (i) => seg.hiddenTracks?.includes(song.tracks[i]?.id);
+  let i = row + dir;
+  while (i >= 0 && i < song.tracks.length && hidden(i)) i += dir;
+  if (i < 0 || i >= song.tracks.length) return dir < 0 ? 0 : song.tracks.length - 1;
+  return i;
+}
 function moveCursor(key) {
   const song = history.song;
   const seg = song.segments.find((s) => s.id === activeSegId);
@@ -696,8 +748,8 @@ function moveCursor(key) {
   if (index == null) index = 0;
   if (key === 'ArrowLeft') index = Math.max(0, index - 1);
   else if (key === 'ArrowRight') index = Math.min(steps - 1, index + 1);
-  else if (key === 'ArrowUp') row = Math.max(0, row - 1);
-  else if (key === 'ArrowDown') row = Math.min(song.tracks.length - 1, row + 1);
+  else if (key === 'ArrowUp') row = stepRow(song, seg, row, -1);
+  else if (key === 'ArrowDown') row = stepRow(song, seg, row, +1);
   const track = song.tracks[row];
   selection = { trackId: track.id, index };
   grid.render(viewNow());

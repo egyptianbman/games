@@ -1,10 +1,13 @@
 // SoundBlocks presets tests — plain script, throws on failure.
+// DEMOS are randomized per build (each rolls a song inside its family);
+// surpriseSegment returns the style name it used and rewrites one segment.
 import { strict as assert } from 'node:assert';
 import { DEMOS, STYLES, surpriseSegment } from '../src/presets.js';
 import {
-  serializeSong, deserializeSong, SCALES, DRUM_PIECES, MAX_TRACKS,
-  createSong, addTrack, getClip, setCell,
+  serializeSong, deserializeSong, SCALES, MAX_TRACKS,
+  createSong, addTrack, getClip, insertSegment,
 } from '../src/model.js';
+import { GM_DRUM_KEYS } from '../src/gm-data.js';
 
 const isDrum = (t) => t.sound.kind === 'drum';
 const clipOf = (song, trackId, segId) => getClip(song, trackId, segId);
@@ -12,6 +15,13 @@ const clipOf = (song, trackId, segId) => getClip(song, trackId, segId);
 // NB: arrays from imported modules carry Bun's module-realm prototype, which
 // strict deepEqual rejects — compare via JSON instead.
 const jsonEq = (a, b, msg) => assert.equal(JSON.stringify(a), JSON.stringify(b), msg);
+
+// content signature ignoring uuids — used to prove two builds differ
+const structure = (s) => JSON.stringify({
+  tempo: s.tempo, key: s.key, scale: s.scale,
+  segments: s.segments.map((g) => [g.name, g.measures, g.tempo ?? 0, g.repeat, g.loop]),
+  tracks: s.tracks.map((t) => [t.sound, s.segments.map((g) => t.clips[g.id])]),
+});
 
 // ---------- DEMOS shape ----------
 jsonEq(STYLES, ['pop', 'funk', 'march', 'chill']);
@@ -26,19 +36,29 @@ for (const demo of DEMOS) {
   assert.ok(round, `${demo.id}: serializes + validates`);
   assert.equal(round.title, demo.title);
 
-  // track mix: ≥3 distinct drum-piece rows + ≥1 melodic row
+  // structure: 2-3 sections, plausible tempo
+  assert.ok(song.segments.length >= 2 && song.segments.length <= 3,
+    `${demo.id}: 2-3 sections (got ${song.segments.length})`);
+  assert.ok(song.tempo >= 60 && song.tempo <= 140, `${demo.id}: tempo ${song.tempo} in band`);
+  for (const seg of song.segments) {
+    assert.ok(seg.tempo === undefined || (seg.tempo > 0 && seg.tempo <= 220),
+      `${demo.id}: section tempo override sane`);
+  }
+
+  // track mix: kick/snare/hat rows + bass + melodic rows
   const drums = song.tracks.filter(isDrum);
   const melodic = song.tracks.filter((t) => !isDrum(t));
   assert.ok(drums.length >= 3, `${demo.id}: ≥3 drum rows (got ${drums.length})`);
   assert.equal(new Set(drums.map((t) => t.sound.gmKey)).size, drums.length,
     `${demo.id}: distinct drum pieces`);
   for (const t of drums) {
-    assert.ok(DRUM_PIECES.some((d) => d.gmKey === t.sound.gmKey),
+    assert.ok(GM_DRUM_KEYS.some((d) => d.gmKey === t.sound.gmKey),
       `${demo.id}: gmKey ${t.sound.gmKey} is a known drum piece`);
   }
-  assert.ok(melodic.length >= 1, `${demo.id}: ≥1 melodic track`);
+  assert.ok(melodic.length >= 3, `${demo.id}: ≥3 melodic tracks (bass+comp+lead, got ${melodic.length})`);
+  assert.ok(song.tracks.length <= MAX_TRACKS, `${demo.id}: within MAX_TRACKS`);
 
-  // musical invariants: everything in key
+  // musical invariants: everything in key, velocities sane
   const steps = SCALES[song.scale];
   for (const seg of song.segments) {
     for (const t of song.tracks) {
@@ -55,77 +75,62 @@ for (const demo of DEMOS) {
     }
   }
 
-  // non-empty: drums and melody actually have cells
-  const nonEmpty = song.tracks.some((t) => clipOf(song, t.id, song.segments[0].id).some(Boolean));
-  assert.ok(nonEmpty, `${demo.id}: has cells`);
+  // non-empty
+  assert.ok(song.tracks.some((t) => song.segments.some((g) => clipOf(song, t.id, g.id).some(Boolean))),
+    `${demo.id}: has cells`);
 
-  // deterministic: same build → identical cells + structure (ids are uuids)
-  const structure = (s) => JSON.stringify({
-    tempo: s.tempo, key: s.key, scale: s.scale,
-    segments: s.segments.map((g) => [g.name, g.measures, g.repeat, g.loop]),
-    tracks: s.tracks.map((t) => [t.name, t.sound, s.segments.map((g) => t.clips[g.id])]),
-  });
-  const again = demo.build();
-  assert.equal(structure(again), structure(song), `${demo.id}: deterministic`);
+  // randomized: two builds of the same demo differ
+  assert.notEqual(structure(demo.build()), structure(song),
+    `${demo.id}: two builds differ`);
 }
 
-// ---------- per-plan demo specifics ----------
+// section tempo overrides actually occur across builds (70% per section)
 {
-  const happy = DEMOS[0].build();
-  assert.equal(happy.tempo, 120);
-  assert.equal(happy.key, 0);
-  assert.equal(happy.scale, 'major');
-  assert.equal(happy.segments.length, 2);
-  assert.equal(happy.segments[1].repeat, 2, 'second segment exercises repeat: 2');
-  assert.ok(happy.tracks.length >= 6 && happy.tracks.length <= 8,
-    `Happy Loop has 6-8 tracks (got ${happy.tracks.length})`);
-  // I–V–vi–IV: bass root of bar 1 is C (36), bar 2 G (43), bar 3 A (45), bar 4 F (41)
-  const bass = happy.tracks.find((t) => !isDrum(t) && t.sound.program >= 32 && t.sound.program <= 39);
-  const bassClip = clipOf(happy, bass.id, happy.segments[0].id);
-  assert.equal(bassClip[0].pitch, 36);
-  assert.equal(bassClip[8].pitch, 43);
-  assert.equal(bassClip[16].pitch, 45);
-  assert.equal(bassClip[24].pitch, 41);
-
-  const march = DEMOS[2].build();
-  assert.equal(march.tempo, 112);
-  const snareRow = march.tracks.find((t) => isDrum(t) && t.sound.gmKey === 38);
-  const snareCells = clipOf(march, snareRow.id, march.segments[0].id).filter(Boolean);
-  assert.ok(snareCells.length >= 16, 'Epic March: snare emphasis (16th feel)');
-
-  const funk = DEMOS[3].build();
-  assert.equal(funk.key, 4);
-  assert.equal(funk.scale, 'minor');
-  assert.equal(funk.tempo, 100);
-  // syncopation: kick hits off the beat grid (odd 8th steps)
-  const kick = funk.tracks.find((t) => isDrum(t) && t.sound.gmKey === 36);
-  const kickClip = clipOf(funk, kick.id, funk.segments[0].id);
-  assert.ok(kickClip.some((c, i) => c && i % 8 !== 0 && i % 8 !== 4), 'Space Funk syncopated');
+  let sawOverride = false;
+  for (let i = 0; i < 10 && !sawOverride; i += 1) {
+    const song = DEMOS[0].build();
+    if (song.segments.some((g, k) => k > 0 && g.tempo > 0)) sawOverride = true;
+  }
+  assert.ok(sawOverride, 'some build has a per-section tempo override');
 }
 
 // ---------- surpriseSegment ----------
 {
-  // empty song gains Kick/Snare/Hat + bass + melody
+  // empty song gains kit + bass + melody; returns the style string
   const song = createSong({ title: 'Surprise' });
-  const segId = song.segments[0].id;
-  const { addedTracks } = surpriseSegment(song, segId, 'pop', 42);
-  assert.ok(addedTracks.length >= 3, `adds kit tracks (got ${addedTracks.length})`);
-  assert.ok(song.tracks.some((t) => isDrum(t) && t.sound.gmKey === 36));
-  assert.ok(song.tracks.some((t) => !isDrum(t)));
+  const used = surpriseSegment(song, song.segments[0].id, 'pop', 42);
+  assert.equal(used, 'pop', 'returns the style used');
+  assert.ok(song.tracks.length >= 3, 'adds drum + bass + melody rows');
+  assert.ok(song.tracks.some((t) => isDrum(t)), 'has drums');
+  assert.ok(song.tracks.some((t) => !isDrum(t)), 'has melodic');
 
-  // determinism: same seed → identical patterns (ids are uuids; compare cells)
-  const patternOf = (song) => JSON.stringify(song.tracks.map((t) =>
-    song.segments.map((s) => getClip(song, t.id, s.id))));
-  const a = createSong(); const b = createSong();
-  const r1 = surpriseSegment(a, a.segments[0].id, 'funk', 7);
-  const r2 = surpriseSegment(b, b.segments[0].id, 'funk', 7);
-  jsonEq(r1.addedTracks, r2.addedTracks);
-  assert.equal(patternOf(a), patternOf(b));
+  // style omitted → random pick from STYLES
+  for (let i = 0; i < 12; i += 1) {
+    const s = createSong();
+    assert.ok(STYLES.includes(surpriseSegment(s, s.segments[0].id)),
+      'unstyled surprise returns a STYLES member');
+  }
+
+  const pat = (s) => JSON.stringify(s.tracks.map((t) => s.segments.map((g) => getClip(s, t.id, g.id))));
+
+  // determinism: same (style, seed) → identical cells
+  const a = createSong();
+  const b = createSong();
+  surpriseSegment(a, a.segments[0].id, 'funk', 7);
+  surpriseSegment(b, b.segments[0].id, 'funk', 7);
+  assert.equal(pat(a), pat(b), 'same seed → same pattern');
 
   // different seed → different pattern
   const c = createSong();
   surpriseSegment(c, c.segments[0].id, 'funk', 8);
-  assert.notEqual(patternOf(a), patternOf(c));
+  assert.notEqual(pat(a), pat(c), 'different seed → different pattern');
+
+  // consecutive unseeded calls feel different
+  const d1 = createSong();
+  const d2 = createSong();
+  surpriseSegment(d1, d1.segments[0].id);
+  surpriseSegment(d2, d2.segments[0].id);
+  assert.notEqual(pat(d1), pat(d2), 'unseeded consecutive calls differ');
 
   // every style runs and lands in key
   for (const style of STYLES) {
@@ -140,31 +145,36 @@ for (const demo of DEMOS) {
           `${style}: pitch ${cell.pitch} in key`);
       }
     }
-    // pattern actually filled
     assert.ok(s.tracks.some((t) => clipOf(s, t.id, s.segments[0].id).some(Boolean)),
       `${style}: cells placed`);
   }
 
-  // re-running on a demo song fills existing tracks, adds nothing new
-  const demo = DEMOS[1].build();
-  const segId2 = demo.segments[1].id;
-  const before = demo.tracks.length;
-  const res = surpriseSegment(demo, segId2, 'chill', 5);
-  assert.equal(demo.tracks.length, before, 'no new tracks when kit+bass+melody exist');
-  const drumsWithCells = demo.tracks.filter((t) =>
-    clipOf(demo, t.id, segId2).some(Boolean)).length;
-  assert.ok(drumsWithCells >= 3, 'surprise fills ≥3 rows');
+  // writes ONLY the target segment; key/scale are global and untouched
+  const song2 = createSong({ key: 2, scale: 'minor' });
+  const s0 = song2.segments[0].id;
+  const s1 = insertSegment(song2).id;
+  surpriseSegment(song2, s1, 'chill', 3);
+  // snapshot by id: a later surprise may ADD tracks (which get empty clips
+  // on every segment) — pre-existing tracks' s1 cells must not change
+  const ids = song2.tracks.map((t) => t.id);
+  const snapS1 = () => JSON.stringify(ids.map((id) => clipOf(song2, id, s1)));
+  const before = snapS1();
+  surpriseSegment(song2, s0, 'march', 4);
+  assert.equal(snapS1(), before, 'other segment untouched');
+  assert.ok(song2.tracks.some((t) => clipOf(song2, t.id, s0).some(Boolean)),
+    'target segment filled');
+  assert.equal(`${song2.key}/${song2.scale}`, '2/minor', 'key/scale untouched');
 
-  // MAX_TRACKS respected: full song → no throw, no additions
+  // MAX_TRACKS respected: full song → no throw, no additions, still returns style
   const full = createSong();
   for (let i = 0; i < MAX_TRACKS; i += 1) addTrack(full, { kind: 'gm', program: i });
-  const res2 = surpriseSegment(full, full.segments[0].id, 'pop', 1);
-  assert.equal(res2.addedTracks.length, 0);
+  const fullUsed = surpriseSegment(full, full.segments[0].id, 'pop', 1);
+  assert.equal(fullUsed, 'pop');
   assert.equal(full.tracks.length, MAX_TRACKS);
 
-  // unknown segment → no-op
+  // unknown segment → no-op, still returns the style
   const bad = createSong();
-  jsonEq(surpriseSegment(bad, 'ghost', 'pop', 1), { addedTracks: [] });
+  assert.equal(surpriseSegment(bad, 'ghost', 'pop', 1), 'pop');
 }
 
 console.log('presets.test.js: OK');

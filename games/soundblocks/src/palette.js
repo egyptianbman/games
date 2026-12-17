@@ -1,13 +1,13 @@
 // SoundBlocks — modal palette. Three modes:
-//   'sound' → tabs 🥁 Drum Kit (12 pieces) | 🎼 Instruments (128 GM grouped
-//             by family, filter input) + optional track-name field →
-//             onPick({ sound, name? })
+//   'sound' → tabs 🥁 Drum Kit (all 47 GM keys) | 🎼 Instruments (all 128 GM
+//             programs by family + ✨ Extras non-GM-bank presets, filter
+//             input) + optional track-name field → onPick({ sound, name? })
 //   'key'   → 12 key buttons × 5 scale buttons → onPick({ key, scale })
 //   'track' → same UI as 'sound' incl. name field (add-track flow)
-// current = { kind, program|gmKey } highlights the selection.
+// current = { kind, program|gmKey, bank? } highlights the selection.
 // Styling lives in styles/grid.css (.sb-pal*).
 
-import { GM_PROGRAMS, DRUM_PIECES, KEY_NAMES } from './gm-data.js';
+import { GM_PROGRAMS, GM_DRUM_KEYS, EXTRA_PROGRAMS, KEY_NAMES } from './gm-data.js';
 
 const FAMILIES = [
   ['keys', '🎹 Keys'], ['guitar', '🎸 Guitar'], ['bass', '🎸 Bass'],
@@ -131,7 +131,7 @@ export function createPalette({ container }) {
       list.textContent = '';
 
       if (tab === 'drum') {
-        for (const piece of DRUM_PIECES) {
+        for (const piece of GM_DRUM_KEYS) {
           const b = document.createElement('button');
           b.type = 'button';
           b.className = 'sb-pal-item';
@@ -161,14 +161,39 @@ export function createPalette({ container }) {
         b.type = 'button';
         b.className = 'sb-pal-item';
         b.textContent = `${p.emoji} ${p.name}`;
-        if (current.kind !== 'drum' && current.program === p.program) b.classList.add('on');
+        // a banked (Extras) track must not light up its unbanked GM twin
+        if (current.kind !== 'drum' && !current.bank && current.program === p.program) b.classList.add('on');
         b.addEventListener('click', () => {
           soundPick({ kind: 'gm', program: p.program },
             (nameInput && nameInput.value) || p.name);
         });
         list.append(b);
       }
-      if (!matches.length) {
+      // Extras: named presets from non-GM banks of the bundled font; the
+      // engine reaches them via bank select (CC0/CC32) before the program.
+      const exMatches = EXTRA_PROGRAMS.filter((p) => !q || p.name.toLowerCase().includes(q));
+      if (exMatches.length) {
+        const eh = document.createElement('div');
+        eh.className = 'sb-pal-family';
+        eh.textContent = '✨ Extras';
+        list.append(eh);
+        for (const p of exMatches) {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'sb-pal-item';
+          b.textContent = `${p.emoji} ${p.name}`;
+          const isCur = current.kind !== 'drum' && current.program === p.program
+            && current.bank && current.bank.msb === p.bank.msb
+            && (current.bank.lsb || 0) === (p.bank.lsb || 0);
+          if (isCur) b.classList.add('on');
+          b.addEventListener('click', () => {
+            soundPick({ kind: 'gm', program: p.program, bank: { ...p.bank } },
+              (nameInput && nameInput.value) || p.name);
+          });
+          list.append(b);
+        }
+      }
+      if (!matches.length && !exMatches.length) {
         const none = document.createElement('div');
         none.className = 'sb-pal-none';
         none.textContent = 'No matches';

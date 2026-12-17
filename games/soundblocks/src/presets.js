@@ -1,13 +1,27 @@
 // SoundBlocks — demo songs + surprise-segment generator.
-// DEMOS are deterministic (no RNG — every cell is written out).
-// surpriseSegment uses mulberry32: deterministic given (style, seed).
+// Both are RANDOM per call (mulberry32 seeded from clock^random by default):
+// each demo build() rolls a fresh song inside its own style family, and
+// consecutive Surprise presses feel completely different. Same (style, seed)
+// is still deterministic, which keeps the tests honest.
+//
+// Model notes:
+//   - the grid is 8th notes (STEPS_PER_MEASURE = 8) — "16th bursts" are
+//     dense runs of consecutive steps, the fastest the grid can express;
+//   - phrasing ties/breaks use cell.extend (2 = tie, held through the step;
+//     1 = break, its own note);
+//   - per-section tempo overrides are segment.tempo (0/absent = inherit);
+//     sections keep independent instruments: overrides scope a row's sound to
+//     one segment, and surprise writes overrides so it never leaks across.
 
 import {
-  createSong, addTrack, setCell, setSegmentRepeat, snapToScale, insertSegment, clearClip,
-  SCALES, MAX_TRACKS,
+  createSong, addTrack, setCell, setSegmentRepeat, setSegmentLoop,
+  setSegmentMeasures, snapToScale, scalePitches, insertSegment, clearClip,
+  effSound, MAX_TRACKS,
 } from './model.js';
 
-// ---------- helpers ----------
+export const STYLES = ['pop', 'funk', 'march', 'chill'];
+
+// ---------- rng + small helpers ----------
 
 function mulberry32(seed) {
   let a = seed >>> 0;
@@ -19,442 +33,445 @@ function mulberry32(seed) {
   };
 }
 
-const cell = (pitch, velocity) => ({ pitch, velocity });
+// Unseeded default: two calls in the same millisecond still differ.
+const newSeed = () => (Date.now() ^ Math.floor(Math.random() * 0xffffffff)) >>> 0 || 1;
 
-// place [step, pitch, velocity][] into a track's clip on a segment
-function put(song, trackId, segId, notes) {
-  for (const [i, pitch, velocity] of notes) {
-    setCell(song, trackId, segId, i, cell(pitch, velocity));
-  }
-}
-
-// per-bar step lists → absolute step indices (bar = 8 steps)
-const at = (bar, steps) => steps.map((s) => s + bar * 8);
-
-function drumSong(title, tempo, key, scale) {
-  return createSong({ title, tempo, key, scale });
-}
-function trk(song, sound) {
-  return addTrack(song, sound).id;
-}
-
-// append a new 4-bar segment (model handles clip creation on all tracks)
-function addSeg(song) {
-  const s = insertSegment(song);
-  song.activeSegmentId = s.id;
-  return s;
-}
+const pick = (rng, arr) => arr[Math.floor(rng() * arr.length)];
+const int = (rng, lo, hi) => lo + Math.floor(rng() * (hi - lo + 1));
+const chance = (rng, p) => rng() < p;
+const vel = (rng, base, spread = 10) =>
+  Math.max(1, Math.min(127, base + int(rng, -Math.floor(spread / 2), Math.floor(spread / 2))));
 
 const GM = (program) => ({ kind: 'gm', program });
 const drum = (gmKey) => ({ kind: 'drum', gmKey });
 
-// chord voicings (octave ~4, close) and bass roots per progression
-const CH = {
-  C:  [55, 60, 64, 67], G:  [55, 59, 62, 67], Am: [57, 60, 64, 67],
-  F:  [57, 60, 65, 69], Dm: [57, 62, 65, 69], Bb: [58, 62, 65, 70],
-  Em: [55, 59, 62, 67], Gm: [55, 58, 62, 65], D:  [57, 62, 66, 69],
+function put(song, trackId, segId, notes) {
+  for (const [i, pitch, velocity, extend] of notes) {
+    setCell(song, trackId, segId, i, extend ? { pitch, velocity, extend } : { pitch, velocity });
+  }
+}
+
+const trk = (song, sound) => addTrack(song, sound).id;
+
+
+// ---------- broad GM instrument table (pools, NOT fixed palettes) ----------
+
+const POOLS = {
+  bass: [32, 33, 34, 35, 36, 38, 39],
+  lead: [70, 71, 72, 73, 78, 80, 81, 82, 83, 84, 85, 86, 87],
+  comp: [1, 3, 4, 7, 11, 16, 24, 29, 33, 48],
+  pad: [89, 90, 94, 95, 96, 97, 98, 99, 100, 101, 102],
 };
-const BASS = {
-  C: 36, G: 43, Am: 45, F: 41, Dm: 38, Bb: 34, Em: 40, Gm: 43, D: 38,
+
+// gmKeys that exist in the model's DRUM_PIECES table
+const KITS = {
+  kick: [36],
+  snare: [38, 39],
+  hat: [42, 46],
+  perc: [45, 49, 50, 51, 54, 56, 70],
 };
 
-// bassline: root on 0/2/4/6, fifth on 4 (bright pop move)
-function bassLine(prog, segId, song, trackId, { fill = false } = {}) {
-  const notes = [];
-  prog.forEach((ch, bar) => {
-    const r = BASS[ch];
-    at(bar, [0, 2, 6]).forEach((i) => notes.push([i, r, 110]));
-    notes.push([bar * 8 + 4, r + 7, 95]);
-    if (fill && bar === prog.length - 1) notes.push([bar * 8 + 7, r + 12, 85]);
-  });
-  put(song, trackId, segId, notes);
+// ---------- rhythm grammars ----------
+
+// Bar-level step patterns on the 8th grid. Off-grid steps = syncopation,
+// gap-3 = dotted figures, 4+ consecutive = "16th burst" (grid max density).
+const PATTERNS = {
+  straight: [[0, 2, 4, 6], [0, 4], [0, 2, 4], [0, 4, 6]],
+  syncopated: [[0, 3, 6], [0, 3, 4, 6], [0, 2, 5, 6], [0, 1, 4, 6], [0, 3, 5, 7]],
+  dotted: [[0, 3, 6], [0, 3], [0, 3, 4, 7], [0, 6]],
+  dense: [[0, 1, 2, 3, 4, 5, 6, 7], [0, 1, 2, 4, 5, 6], [0, 2, 3, 4, 6, 7], [0, 1, 2, 3, 4, 6]],
+  sparse: [[0], [4], [0, 6], [2], [6]],
+};
+
+function patternSteps(rng, kinds) {
+  return [...pick(rng, PATTERNS[pick(rng, kinds)])];
 }
 
-// kick/snare/hat rows for a 4-bar segment
-function kitRows(song, kickId, snareId, hatId, segId, { fill = false } = {}) {
-  const kick = [], snare = [], hat = [];
-  for (let bar = 0; bar < 4; bar += 1) {
-    at(bar, [0, 4]).forEach((i) => kick.push([i, 36, 118]));
-    at(bar, [2, 6]).forEach((i) => snare.push([i, 38, 102]));
-    at(bar, [0, 1, 2, 3, 4, 5, 6, 7]).forEach((i) => hat.push([i, 42, i % 2 === 0 ? 92 : 58]));
-  }
-  if (fill) { // bar-4 snare fill into the next section
-    snare.push([30, 38, 95], [31, 38, 105]);
-    kick.push([28, 36, 122]);
-  }
-
-  put(song, kickId, segId, kick);
-  put(song, snareId, segId, snare);
-  put(song, hatId, segId, hat);
+// density-thinned variant of a pattern (rests)
+function thin(rng, steps, density) {
+  return steps.filter((s, i) => i === 0 || rng() < density + 0.15);
 }
 
-// piano/e-piano comp: chord stabs on 0 and 4 of each bar
-function compRows(song, prog, trackId, segId, vel = 85) {
-  const notes = [];
-  prog.forEach((ch, bar) => {
-    at(bar, [0, 4]).forEach((i, k) => CH[ch].forEach((p) => notes.push([i, p, k === 0 ? vel : vel - 15])));
-  });
-  put(song, trackId, segId, notes);
-}
-
-// ---------- demo 1: Happy Loop — C major 120, I–V–vi–IV ----------
-
-function buildHappyLoop() {
-  const song = drumSong('Happy Loop', 120, 0, 'major');
-  const kick = trk(song, drum(36));
-  const snare = trk(song, drum(38));
-  const hat = trk(song, drum(42));
-  const bass = trk(song, GM(33));
-  const piano = trk(song, GM(0));
-  const lead = trk(song, GM(80));
-
-  const A = song.segments[0]; // first (default) segment
-  kitRows(song, kick, snare, hat, A.id, { fill: true });
-  bassLine(['C', 'G', 'Am', 'F'], A.id, song, bass);
-  compRows(song, ['C', 'G', 'Am', 'F'], piano, A.id, 88);
-  put(song, lead, A.id, [
-    [0, 76, 100], [2, 74, 88], [4, 72, 96], [6, 74, 80],
-    [8, 71, 92], [10, 74, 84], [12, 79, 100], [14, 74, 80],
-    [16, 76, 96], [18, 74, 84], [20, 72, 92], [22, 69, 80],
-    [24, 77, 96], [26, 76, 84], [28, 74, 92], [30, 72, 100],
-  ]);
-
-  const B = addSeg(song);
-  setSegmentRepeat(song, B.id, 2); // shows repeats
-  kitRows(song, kick, snare, hat, B.id);
-  bassLine(['Am', 'F', 'C', 'G'], B.id, song, bass);
-  compRows(song, ['Am', 'F', 'C', 'G'], piano, B.id, 82);
-  put(song, lead, B.id, [
-    [0, 81, 100], [2, 79, 88], [4, 76, 96], [6, 72, 80],
-    [8, 77, 92], [10, 76, 84], [12, 72, 92], [14, 69, 78],
-    [16, 72, 88], [18, 74, 80], [20, 76, 92], [22, 79, 84],
-    [24, 74, 96], [26, 71, 84], [28, 67, 88], [30, 74, 100],
-  ]);
-  return song;
-}
-
-// ---------- demo 2: Lo-fi Chill — D minor 84 ----------
-
-function buildLoFi() {
-  const song = drumSong('Lo-fi Chill', 84, 2, 'minor');
-  const kick = trk(song, drum(36));
-  const snare = trk(song, drum(38));
-  const hat = trk(song, drum(42));
-  const bass = trk(song, GM(32));
-  const epiano = trk(song, GM(4));
-
-  const progA = ['Dm', 'Bb', 'Gm', 'C'];
-  const progB = ['Dm', 'Gm', 'Bb', 'C'];
-
-  const A = song.segments[0]; // first (default) segment
-  // soft sparse kit: kick 0 & 6 (lazy), snare 4 only, hats swung-ish sparse
-  put(song, kick, A.id, [[0, 36, 92], [6, 36, 78], [16, 36, 92], [22, 36, 78], [24, 36, 88]]);
-  put(song, snare, A.id, [[4, 38, 72], [12, 38, 70], [20, 38, 72], [28, 38, 66]]);
-  put(song, hat, A.id, [0, 3, 4, 7, 8, 11, 12, 15, 16, 19, 20, 23, 24, 27, 28, 31]
-    .map((i) => [i, 42, i % 4 === 0 ? 66 : 44]));
-  bassLine(progA, A.id, song, bass);
-  // e-piano: whole-bar chord tones, gentle arpeggio feel
-  const ep = [];
-  progA.forEach((ch, bar) => {
-    const v = CH[ch];
-    at(bar, [0, 2, 4, 6]).forEach((i, k) => ep.push([i, v[k % v.length], k === 0 ? 74 : 58]));
-  });
-  put(song, epiano, A.id, ep);
-
-  const B = addSeg(song);
-  put(song, kick, B.id, [[0, 36, 90], [10, 36, 74], [16, 36, 90], [26, 36, 72], [30, 36, 80]]);
-  put(song, snare, B.id, [[4, 38, 70], [12, 38, 68], [20, 38, 70], [28, 38, 64]]);
-  put(song, hat, B.id, [0, 3, 4, 7, 8, 11, 12, 15, 16, 19, 20, 23, 24, 27, 28, 31]
-    .map((i) => [i, 42, i % 4 === 0 ? 62 : 42]));
-  bassLine(progB, B.id, song, bass);
-  const epB = [];
-  progB.forEach((ch, bar) => {
-    const v = CH[ch];
-    at(bar, [0, 3, 6]).forEach((i, k) => epB.push([i, v[(k + 1) % v.length], k === 0 ? 72 : 55]));
-  });
-  put(song, epiano, B.id, epB);
-  return song;
-}
-
-// ---------- demo 3: Epic March — C major 112, snare emphasis ----------
-
-function buildEpicMarch() {
-  const song = drumSong('Epic March', 112, 0, 'major');
-  const kick = trk(song, drum(36));
-  const snare = trk(song, drum(38));
-  const hat = trk(song, drum(42));
-  const tom = trk(song, drum(45));
-  const brass = trk(song, GM(61)); // Brass Section
-  const bass = trk(song, GM(34));  // Pick Bass (tuba-ish weight)
-
-  // dotted march rhythm: beats at 0, 3, 4, 7 (dotted quarters feel in 8ths)
-  const A = song.segments[0]; // first (default) segment
-  for (let bar = 0; bar < 4; bar += 1) {
-    at(bar, [0, 3, 4]).forEach((i) => put(song, kick, A.id, [[i, 36, 120]]));
-    at(bar, [0, 1, 2, 3, 4, 5, 6, 7]).forEach((i) =>
-      put(song, snare, A.id, [[i, 38, i % 2 === 0 ? 110 : 70]]));
-    at(bar, [0, 4]).forEach((i) => put(song, hat, A.id, [[i, 42, 100]]));
-  }
-  // tom fill bar 4
-  put(song, tom, A.id, [[24, 45, 110], [26, 45, 100], [28, 45, 110], [30, 45, 118], [31, 45, 124]]);
-  // brass fanfare: G-G-G | C... dotted
-  put(song, brass, A.id, [
-    [0, 67, 115], [3, 67, 95], [4, 67, 115],
-    [8, 72, 118], [12, 71, 95], [14, 67, 90],
-    [16, 69, 112], [20, 67, 95],
-    [24, 64, 105], [26, 67, 100], [28, 72, 120],
-  ]);
-  bassLine(['C', 'C', 'G', 'C'], A.id, song, bass);
-
-  const B = addSeg(song);
-  setSegmentRepeat(song, B.id, 2);
-  for (let bar = 0; bar < 4; bar += 1) {
-    at(bar, [0, 4]).forEach((i) => put(song, kick, B.id, [[i, 36, 120]]));
-    at(bar, [0, 1, 2, 3, 4, 5, 6, 7]).forEach((i) =>
-      put(song, snare, B.id, [[i, 38, i % 2 === 0 ? 112 : 74]]));
-    at(bar, [0, 2, 4, 6]).forEach((i) => put(song, hat, B.id, [[i, 42, 92]]));
-  }
-  put(song, tom, B.id, [[28, 45, 112], [30, 45, 118], [31, 45, 126]]);
-  put(song, brass, B.id, [
-    [0, 76, 118], [2, 74, 95], [4, 72, 110], [6, 71, 90],
-    [8, 69, 108], [12, 72, 100],
-    [16, 67, 108], [20, 64, 92], [22, 67, 96],
-    [24, 72, 122], [28, 67, 110],
-  ]);
-  bassLine(['Am', 'F', 'G', 'C'], B.id, song, bass);
-  return song;
-}
-
-// ---------- demo 4: Space Funk — E minor 100, synth bass + clav ----------
-
-function buildSpaceFunk() {
-  const song = drumSong('Space Funk', 100, 4, 'minor');
-  const kick = trk(song, drum(36));
-  const snare = trk(song, drum(39)); // clap instead of snare — funk
-  const hat = trk(song, drum(42));
-  const openHat = trk(song, drum(46));
-  const cowbell = trk(song, drum(56));
-  const bass = trk(song, GM(38)); // Synth Bass 1
-  const clav = trk(song, GM(7));  // Clavichord-ish keys
-  const lead = trk(song, GM(81)); // Sawtooth Lead
-
-  const progA = ['Em', 'C', 'G', 'D'];
-  const progB = ['Em', 'G', 'C', 'D'];
-
-  const A = song.segments[0]; // first (default) segment
-  // syncopated kick: 0, 3, 6 (+ ghost), snare(clap) 2 & 6, hats 16ths-ish
-  const kickA = [];
-  for (let bar = 0; bar < 4; bar += 1) at(bar, [0, 3, 6]).forEach((i) => kickA.push([i, 36, 118]));
-  kickA.push([22, 36, 90]);
-  put(song, kick, A.id, kickA);
-  const snareA = [];
-  for (let bar = 0; bar < 4; bar += 1) at(bar, [2, 6]).forEach((i) => snareA.push([i, 39, 105]));
-  put(song, snare, A.id, snareA);
-  const hatA = [];
-  for (let bar = 0; bar < 4; bar += 1) at(bar, [0, 1, 2, 3, 4, 5, 6, 7]).forEach((i) => hatA.push([i, 42, i % 2 === 0 ? 88 : 60]));
-  put(song, hat, A.id, hatA);
-  // open hat offbeats + cowbell accents
-  const oh = [], cb = [];
-  for (let bar = 0; bar < 4; bar += 1) {
-    at(bar, [1, 5]).forEach((i) => oh.push([i, 46, 76]));
-    if (bar % 2 === 1) at(bar, [3]).forEach((i) => cb.push([i, 56, 95]));
-  }
-  put(song, openHat, A.id, oh);
-  put(song, cowbell, A.id, cb);
-  // synth bass: 16th groove on root/fifth/octave (chord tones only)
-  const bassA = [];
-  progA.forEach((ch, bar) => {
-    const r = BASS[ch];
-    at(bar, [0, 2, 3, 4, 6, 7]).forEach((i, k) => {
-      const p = k === 2 ? r + 7 : k === 4 ? r + 12 : k === 5 ? r + 7 : r;
-      bassA.push([i, p, k === 0 ? 115 : 92]);
+// melody motif: contour walk over the in-scale pitch pool with per-bar
+// rhythm variety (syncopation, dotted figures, dense "16th" runs, rests).
+// Phrasing: a note occasionally ties into the next step (extend 2) or,
+// when the walk repeats a pitch, breaks the run (extend 1).
+function melodyMotif(rng, song, {
+  bars, density, rangeSteps, baseOct, kinds, tieChance = 0.12, syncBase = 72,
+}) {
+  const pool = scalePitches(song, 36, 108); // ascending in-scale pitches
+  const near = (p) => {
+    let best = 0;
+    let bestD = Infinity;
+    pool.forEach((q, i) => {
+      const d = Math.abs(q - p);
+      if (d < bestD) { bestD = d; best = i; }
     });
-  });
-  put(song, bass, A.id, bassA);
-  // clav comp: short stabs on 0 and 5 (syncopated)
-  const clavA = [];
-  progA.forEach((ch, bar) => {
-    at(bar, [0, 5]).forEach((i, k) => CH[ch].slice(0, 3).forEach((p) => clavA.push([i, p, k === 0 ? 92 : 74])));
-  });
-  put(song, clav, A.id, clavA);
-  // lead: minor pentatonic riff
-  put(song, lead, A.id, [
-    [0, 74, 100], [3, 71, 84], [6, 67, 92],
-    [8, 64, 88], [11, 67, 80], [14, 71, 92],
-    [16, 74, 96], [19, 78, 88], [22, 74, 84],
-    [24, 71, 92], [28, 67, 100], [30, 64, 84],
-  ]);
-
-  const B = addSeg(song);
-  setSegmentRepeat(song, B.id, 2);
-  const kickB = [];
-  for (let bar = 0; bar < 4; bar += 1) at(bar, [0, 3, 4, 6]).forEach((i) => kickB.push([i, 36, 118]));
-  put(song, kick, B.id, kickB);
-  const snareB = [];
-  for (let bar = 0; bar < 4; bar += 1) at(bar, [2, 6]).forEach((i) => snareB.push([i, 39, 108]));
-  snareB.push([31, 39, 118]);
-  put(song, snare, B.id, snareB);
-  const hatB = [];
-  for (let bar = 0; bar < 4; bar += 1) at(bar, [0, 1, 2, 3, 4, 5, 6, 7]).forEach((i) => hatB.push([i, 42, i % 2 === 0 ? 90 : 62]));
-  put(song, hat, B.id, hatB);
-  const ohB = [];
-  for (let bar = 0; bar < 4; bar += 1) at(bar, [7]).forEach((i) => ohB.push([i, 46, 84]));
-  put(song, openHat, B.id, ohB);
-  const bassB = [];
-  progB.forEach((ch, bar) => {
-    const r = BASS[ch];
-    at(bar, [0, 2, 3, 4, 6, 7]).forEach((i, k) => {
-      const p = k === 2 ? r + 7 : k === 3 ? r + 12 : k === 5 ? r + 7 : r;
-      bassB.push([i, p, k === 0 ? 115 : 90]);
+    return best;
+  };
+  const lo = Math.max(0, near(baseOct) - rangeSteps);
+  const hi = Math.min(pool.length - 1, near(baseOct) + rangeSteps);
+  const anchorIdx = near(syncBase);
+  let curIdx = near(baseOct);
+  let lastP = null;
+  const out = [];
+  for (let bar = 0; bar < bars; bar += 1) {
+    const steps = thin(rng, patternSteps(rng, kinds), density);
+    (steps.length ? steps : [0]).forEach((s, k) => {
+      const abs = bar * 8 + s;
+      if (k === 0 && chance(rng, 0.7)) {
+        curIdx = Math.max(lo, Math.min(hi, anchorIdx + int(rng, -1, 1))); // phrase anchor
+      } else {
+        // contour walk: mostly stepwise, sometimes a bigger leap
+        curIdx += int(rng, -2, 2) + (chance(rng, 0.25) ? int(rng, -2, 2) : 0);
+        curIdx = Math.max(lo, Math.min(hi, curIdx));
+      }
+      const p = pool[curIdx];
+      // repeated pitch: sometimes a break (own note), usually a plain hit
+      const brk = p === lastP && chance(rng, 0.5) ? 1 : 0;
+      out.push([abs, p, vel(rng, 92, 18), brk]);
+      lastP = p;
+      if (chance(rng, tieChance) && s < 7) {
+        out.push([abs + 1, p, vel(rng, 70, 10), 2]); // tie: previous note held
+      }
     });
+  }
+  return out;
+}
+
+// bass line: random groove over a degree progression; roots snap to the key
+function bassLine(rng, song, prog, bars, { kinds = ['straight', 'syncopated'], base = 36 } = {}) {
+  const out = [];
+  for (let bar = 0; bar < bars; bar += 1) {
+    const deg = prog[bar % prog.length];
+    const root = snapToScale(song, base + deg);
+    const steps = thin(rng, patternSteps(rng, kinds), 0.75);
+    steps.forEach((s, k) => {
+      const p = k === 0 ? root : chance(rng, 0.25) ? snapToScale(song, root + 7) : root;
+      out.push([bar * 8 + s, p, vel(rng, k === 0 ? 110 : 96, 12)]);
+    });
+    if (chance(rng, 0.2)) out.push([bar * 8 + 7, snapToScale(song, root + 12), vel(rng, 84, 8)]);
+  }
+  return out;
+}
+
+// chord comp: 3-note voicings stacked in scale steps over a progression
+function compNotes(rng, song, prog, bars, { steps = [0, 4], spread = 1 } = {}) {
+  const pool = scalePitches(song, 36, 108);
+  const near = (p) => pool.reduce(
+    (best, q, i) => (Math.abs(q - p) < Math.abs(pool[best] - p) ? i : best), 0,
+  );
+  const out = [];
+  for (let bar = 0; bar < bars; bar += 1) {
+    const deg = prog[bar % prog.length];
+    const rootIdx = near(snapToScale(song, 60 + deg));
+    const voice = [0, 2, 4].map((iv) => pool[Math.min(pool.length - 1, rootIdx + iv * spread)]);
+    for (const s of steps) {
+      const v = s === 0 ? 88 : 74;
+      voice.forEach((p, k) => out.push([bar * 8 + s, p, vel(rng, k === 0 ? v : v - 12, 8)]));
+    }
+  }
+  return out;
+}
+
+// drum kit rows for one segment. kit = gmKeys {kick, snare, hat, perc?};
+// grammar picks step patterns per role with randomness.
+function drumRows(rng, song, seg, kit, {
+  kickKinds = ['straight', 'syncopated'],
+  snareEvery = 2,
+  hatDensity = 0.5,
+  fillChance = 0.5,
+} = {}) {
+  const bars = seg.measures;
+  const kick = [];
+  const snare = [];
+  const hats = [];
+  const extra = [];
+  for (let bar = 0; bar < bars; bar += 1) {
+    for (const s of thin(rng, patternSteps(rng, kickKinds), 0.85)) {
+      kick.push([bar * 8 + s, kit.kick, vel(rng, 114, 10)]);
+    }
+    for (let s = 0; s < 8; s += snareEvery) {
+      const backbeat = s === 2 || s === 6;
+      if (backbeat || chance(rng, 0.4)) {
+        snare.push([bar * 8 + s, kit.snare, vel(rng, backbeat ? 102 : 76, 12)]);
+      }
+    }
+    for (let s = 0; s < 8; s += 1) {
+      if (s % 2 === 0 || chance(rng, hatDensity)) {
+        hats.push([bar * 8 + s, kit.hat, vel(rng, s % 2 === 0 ? 88 : 56, 14)]);
+      }
+    }
+    if (kit.perc && chance(rng, 0.5)) {
+      for (const s of patternSteps(rng, ['syncopated', 'dotted'])) {
+        extra.push([bar * 8 + s, kit.perc, vel(rng, 90, 14)]);
+      }
+    }
+  }
+  if (fillChance && chance(rng, fillChance)) { // fill into the next section
+    const fill = patternSteps(rng, ['dense', 'syncopated']);
+    fill.forEach((s, k) => {
+      snare.push([(bars - 1) * 8 + 4 + Math.min(3, k), kit.snare, vel(rng, 96 + k * 6, 6)]);
+    });
+  }
+  return { kick, snare, hats, extra };
+}
+
+function writeDrums(song, seg, kit, rows) {
+  put(song, kit.kickId, seg.id, rows.kick);
+  put(song, kit.snareId, seg.id, rows.snare);
+  put(song, kit.hatId, seg.id, rows.hats);
+  if (kit.percId && rows.extra.length) put(song, kit.percId, seg.id, rows.extra);
+}
+
+// ---------- structure ----------
+
+const SECTION_NAMES = ['Intro', 'A', 'B', 'Chorus', 'Bridge', 'Outro'];
+
+// 2-3 sections; later sections drift in tempo/register; repeat/loop varies.
+function buildStructure(song, rng, { tempoDrift = 8, sectionTempoChance = 0.7 } = {}) {
+  const n = int(rng, 2, 3);
+  const segs = [song.segments[0]];
+  for (let i = 1; i < n; i += 1) segs.push(insertSegment(song));
+  segs.forEach((seg, i) => {
+    seg.name = SECTION_NAMES[Math.min(i + (i === 0 ? 0 : 1), SECTION_NAMES.length - 1)];
+    if (i > 0 && chance(rng, sectionTempoChance)) {
+      // per-section tempo override (model: positive number; 0/absent = inherit)
+      seg.tempo = Math.max(40, Math.min(220, song.tempo + int(rng, -tempoDrift, tempoDrift)));
+    }
+    if (i > 0 && chance(rng, 0.4)) setSegmentMeasures(song, seg.id, pick(rng, [2, 4, 8]));
+    if (i > 0 && chance(rng, 0.35)) setSegmentRepeat(song, seg.id, int(rng, 1, 2));
+    if (chance(rng, 0.15)) setSegmentLoop(song, seg.id, true);
   });
-  put(song, bass, B.id, bassB);
-  const clavB = [];
-  progB.forEach((ch, bar) => {
-    at(bar, [0, 5]).forEach((i, k) => CH[ch].slice(0, 3).forEach((p) => clavB.push([i, p, k === 0 ? 90 : 72])));
+  return segs;
+}
+
+// ---------- demo families ----------
+// Each family = its own sonic world: tempo band, instrument pools, rhythm
+// grammar, structure flavor. build() rolls everything random inside it.
+
+const FAMILIES = {
+  'sunny-pop': {
+    tempos: [104, 126], keys: [0, 2, 4, 5, 7], scales: ['major', 'major', 'blues'],
+    bass: [33, 34, 36, 38], comp: [0, 1, 4, 5, 7, 11, 16, 24, 27],
+    pad: [88, 89, 94, 95], lead: [73, 80, 81, 56, 57],
+    kickKinds: ['straight', 'syncopated'], snareEvery: 2, hatDensity: 0.6,
+    melodyKinds: ['straight', 'syncopated', 'dotted'], density: [0.35, 0.6],
+    tempoDrift: 6,
+  },
+  'lofi-ambient': {
+    tempos: [70, 92], keys: [0, 2, 3, 5, 7, 9], scales: ['minor', 'minor', 'pentatonic', 'blues'],
+    bass: [32, 33, 35, 36], comp: [4, 5, 11, 16, 24, 25, 45, 46],
+    pad: [88, 89, 90, 91, 96, 97, 100, 101], lead: [70, 71, 73, 104, 105, 45],
+    kickKinds: ['straight', 'sparse'], snareEvery: 4, hatDensity: 0.3,
+    melodyKinds: ['sparse', 'dotted', 'straight'], density: [0.15, 0.4],
+    tempoDrift: 10,
+  },
+  'epic-orchestral': {
+    tempos: [96, 132], keys: [0, 2, 3, 5, 7], scales: ['major', 'minor', 'minor'],
+    bass: [40, 41, 42, 43, 45, 48], comp: [42, 48, 49, 50, 40, 44],
+    pad: [48, 49, 51, 52, 95, 96], lead: [60, 61, 66, 68, 70, 71, 73],
+    kickKinds: ['straight'], snareEvery: 1, hatDensity: 0.25,
+    melodyKinds: ['dotted', 'straight', 'dense'], density: [0.3, 0.55],
+    tempoDrift: 12,
+  },
+  'synth-funk': {
+    tempos: [92, 118], keys: [0, 2, 4, 5, 7, 9], scales: ['minor', 'minor', 'blues'],
+    bass: [33, 36, 38, 39], comp: [7, 6, 27, 28, 11, 12],
+    pad: [95, 98, 99, 100, 102], lead: [80, 81, 82, 83, 84, 86, 87],
+    kickKinds: ['syncopated'], snareEvery: 2, hatDensity: 0.9,
+    melodyKinds: ['syncopated', 'dense', 'dotted'], density: [0.3, 0.6],
+    tempoDrift: 8,
+  },
+};
+
+function buildFamilySong(title, family) {
+  const rng = mulberry32(newSeed());
+  const song = createSong({
+    title,
+    tempo: int(rng, family.tempos[0], family.tempos[1]),
+    key: pick(rng, family.keys),
+    scale: pick(rng, family.scales),
   });
-  put(song, clav, B.id, clavB);
-  put(song, lead, B.id, [
-    [0, 78, 96], [2, 74, 80], [4, 71, 92], [7, 67, 84],
-    [8, 74, 92], [12, 78, 88], [14, 83, 96],
-    [16, 79, 92], [20, 76, 84], [22, 72, 88],
-    [24, 74, 96], [26, 71, 84], [28, 67, 92], [30, 62, 100],
-  ]);
+
+  // random instrument set for this build (gmKeys + programs drawn fresh)
+  const kickKey = pick(rng, KITS.kick);
+  const snareKey = pick(rng, KITS.snare);
+  const hatKey = pick(rng, KITS.hat);
+  const percKey = chance(rng, 0.5) ? pick(rng, KITS.perc) : null;
+  const kickId = trk(song, drum(kickKey));
+  const snareId = trk(song, drum(snareKey));
+  const hatId = trk(song, drum(hatKey));
+  const percId = percKey === null ? null : trk(song, drum(percKey));
+  const bassId = trk(song, GM(pick(rng, family.bass)));
+  const compId = trk(song, GM(pick(rng, family.comp)));
+  const padId = chance(rng, 0.6) ? trk(song, GM(pick(rng, family.pad))) : null;
+  const leadId = trk(song, GM(pick(rng, family.lead)));
+
+  const kit = { kickId, snareId, hatId, percId };
+  const segs = buildStructure(song, rng, { tempoDrift: family.tempoDrift });
+  const prog = randomProgression(rng);
+
+  segs.forEach((seg, i) => {
+    const bars = seg.measures;
+    writeDrums(song, seg, kit, drumRows(rng, song, seg, {
+      kick: kickKey, snare: snareKey, hat: hatKey, perc: percKey,
+    }, {
+      kickKinds: family.kickKinds,
+      snareEvery: family.snareEvery,
+      hatDensity: family.hatDensity,
+    }));
+    put(song, bassId, seg.id, bassLine(rng, song, prog, bars, {
+      kinds: i === 0 ? ['straight'] : ['straight', 'syncopated'],
+      base: 36 + int(rng, -12, 0),
+    }));
+    put(song, compId, seg.id, compNotes(rng, song, prog, bars, {
+      steps: i === 0 ? [0] : pick(rng, [[0, 4], [0, 2, 4, 6], [0, 3, 6]]),
+    }));
+    if (padId && chance(rng, 0.7)) {
+      put(song, padId, seg.id, compNotes(rng, song, prog, bars, { steps: [0], spread: 2 }));
+    }
+    // lead: contour motif, denser in later sections, varied register
+    const density = family.density[0] + rng() * (family.density[1] - family.density[0]);
+    put(song, leadId, seg.id, melodyMotif(rng, song, {
+      bars,
+      density: Math.min(0.6, density + i * 0.08),
+      rangeSteps: int(rng, 3, 7),
+      baseOct: pick(rng, [60, 67, 72, 76, 79]),
+      kinds: family.melodyKinds,
+      tieChance: chance(rng, 0.5) ? 0.2 : 0.08,
+      syncBase: pick(rng, [60, 67, 72, 79]),
+    }));
+  });
   return song;
+}
+
+// scale-degree progressions (0-based degrees within the song scale)
+function randomProgression(rng) {
+  return pick(rng, [
+    [0, 5, 3, 4], [0, 4, 5, 3], [0, 3, 4, 4], [0, 5, 4, 3],
+    [0, 2, 5, 6], [0, 6, 3, 4], [0, 4, 3, 5], [0, 0, 5, 4],
+  ]);
 }
 
 export const DEMOS = [
-  { id: 'happy-loop', title: 'Happy Loop', build: buildHappyLoop },
-  { id: 'lofi-chill', title: 'Lo-fi Chill', build: buildLoFi },
-  { id: 'epic-march', title: 'Epic March', build: buildEpicMarch },
-  { id: 'space-funk', title: 'Space Funk', build: buildSpaceFunk },
+  { id: 'happy-loop', title: 'Happy Loop', build: () => buildFamilySong('Happy Loop', FAMILIES['sunny-pop']) },
+  { id: 'lofi-chill', title: 'Lo-fi Chill', build: () => buildFamilySong('Lo-fi Chill', FAMILIES['lofi-ambient']) },
+  { id: 'epic-march', title: 'Epic March', build: () => buildFamilySong('Epic March', FAMILIES['epic-orchestral']) },
+  { id: 'space-funk', title: 'Space Funk', build: () => buildFamilySong('Space Funk', FAMILIES['synth-funk']) },
 ];
 
 // ---------- surprise generator ----------
 
-export const STYLES = ['pop', 'funk', 'march', 'chill'];
-
-// chord degrees (scale-relative semitones) per style, over a I–V–vi–IV-ish loop
-const STYLE_PROGS = {
-  pop:   [[0, 4, 7], [0, 5, 7], [0, 2, 7], [0, 4, 5]],
-  funk:  [[0, 3, 7, 10], [0, 3, 7, 10], [0, 5, 9, 10], [0, 4, 7, 10]],
-  march: [[0, 7, 12], [0, 4, 7], [0, 5, 9], [0, 7, 11]],
-  chill: [[0, 3, 7, 10], [0, 5, 8, 12], [0, 3, 7, 10], [0, 2, 5, 9]],
+// Style grammars: rhythm flavor + progression mood, NOT instrument palettes.
+const STYLE_GRAMMAR = {
+  pop: { kickKinds: ['straight'], snareEvery: 2, hatDensity: 0.6, melodyKinds: ['straight', 'syncopated', 'dotted'] },
+  funk: { kickKinds: ['syncopated'], snareEvery: 2, hatDensity: 0.9, melodyKinds: ['syncopated', 'dense'] },
+  march: { kickKinds: ['straight'], snareEvery: 1, hatDensity: 0.3, melodyKinds: ['dotted', 'straight'] },
+  chill: { kickKinds: ['straight', 'sparse'], snareEvery: 4, hatDensity: 0.35, melodyKinds: ['sparse', 'dotted'] },
 };
 
-const SCALE_NAMES = Object.keys(SCALES);
-
-function inKey(song, degree, octaveBase) {
-  // degree: semitones from tonic; snap into song's scale
-  const p = snapToScale(song, octaveBase + degree);
-  return Math.min(127, Math.max(0, p));
+function hasRow(song, kind, match) {
+  return song.tracks.find((t) =>
+    (kind === 'drum' ? t.sound.kind === 'drum' : t.sound.kind === 'gm') && match(t.sound));
 }
 
-function melodicTracks(song) {
-  return song.tracks.filter((t) => t.sound.kind !== 'drum');
-}
-function hasDrum(song, gmKey) {
-  return song.tracks.some((t) => t.sound.kind === 'drum' && t.sound.gmKey === gmKey);
-}
-
-export function surpriseSegment(song, segId, style = 'pop', seed = 1) {
-  const rnd = mulberry32(seed >>> 0);
-  const addedTracks = [];
+/**
+ * Rewrite one segment with a fresh random pattern.
+ * @param style optional; undefined = random pick from STYLES
+ * @param seed optional; default = clock^random (consecutive calls differ)
+ * @returns the style name that was used (string)
+ */
+export function surpriseSegment(song, segId, style, seed = newSeed()) {
+  const rng = mulberry32(seed >>> 0);
+  const used = STYLES.includes(style) ? style : pick(rng, STYLES);
   const seg = song.segments.find((s) => s.id === segId);
-  if (!seg) return { addedTracks };
+  if (!seg) return used;
 
-  // Replace, not layer: wipe this segment's cells on every track first so
-  // Surprise rewrites the section instead of stacking onto old notes.
+  const g = STYLE_GRAMMAR[used];
+
+  // Replace, not layer: wipe this segment's cells on every track first.
   song.tracks.forEach((t) => clearClip(song, t.id, segId));
 
-  const addIfMissing = (sound) => {
-    if (song.tracks.length >= MAX_TRACKS) return null;
-    const t = addTrack(song, sound);
-    addedTracks.push(t.name);
-    return t.id;
+  const addIfMissing = (sound) => (song.tracks.length >= MAX_TRACKS ? null : addTrack(song, sound).id);
+
+  // --- rows per role; every call re-rolls the instrument so consecutive
+  // surprises never sound alike. The roll lands on THIS segment's override,
+  // never on the global track sound, so other sections keep their own kit.
+  const setSound = (id, sound) => {
+    if (!id) return;
+    seg.soundOverrides ??= {};
+    seg.soundOverrides[id] = sound;
   };
+  const kickPiece = drum(pick(rng, KITS.kick));
+  const kickId = hasRow(song, 'drum', (s) => KITS.kick.includes(s.gmKey))?.id
+    || addIfMissing(kickPiece);
+  setSound(kickId, kickPiece);
+  const snarePiece = drum(pick(rng, KITS.snare));
+  const snareId = hasRow(song, 'drum', (s) => KITS.snare.includes(s.gmKey))?.id
+    || addIfMissing(snarePiece);
+  setSound(snareId, snarePiece);
+  const hatPiece = drum(pick(rng, KITS.hat));
+  const hatId = hasRow(song, 'drum', (s) => KITS.hat.includes(s.gmKey))?.id
+    || addIfMissing(hatPiece);
+  setSound(hatId, hatPiece);
+  const percPiece = drum(pick(rng, KITS.perc));
+  let percId = hasRow(song, 'drum', (s) => KITS.perc.includes(s.gmKey))?.id ?? null;
+  if (!percId && chance(rng, 0.45)) percId = addIfMissing(percPiece);
+  setSound(percId, percPiece);
 
-  // ensure Kick/Snare/Hat + bass + one melodic row exist
-  const kickId = hasDrum(song, 36)
-    ? song.tracks.find((t) => t.sound.gmKey === 36).id
-    : addIfMissing(drum(36));
-  const snareKey = hasDrum(song, 38) ? 38 : 39;
-  const snareId = hasDrum(song, snareKey)
-    ? song.tracks.find((t) => t.sound.gmKey === snareKey).id
-    : addIfMissing(drum(snareKey));
-  const hatId = hasDrum(song, 42)
-    ? song.tracks.find((t) => t.sound.gmKey === 42).id
-    : addIfMissing(drum(42));
-  const bassTrack = song.tracks.find((t) => t.sound.kind === 'gm' && t.sound.program >= 32 && t.sound.program <= 39);
-  const bassId = bassTrack ? bassTrack.id : addIfMissing(GM(33));
-  const melodyTracks = melodicTracks(song).filter((t) =>
-    !(t.sound.program >= 32 && t.sound.program <= 39));
-  const melodyId = melodyTracks.length
-    ? melodyTracks[0].id
-    : addIfMissing(GM(0));
+  // --- bass: one row, re-rolled from the broad table every call
+  const bassPiece = GM(pick(rng, POOLS.bass));
+  const bassId = hasRow(song, 'gm', (s) => s.program >= 32 && s.program <= 39)?.id
+    || addIfMissing(bassPiece);
+  setSound(bassId, bassPiece);
 
-  const prog = STYLE_PROGS[style] || STYLE_PROGS.pop;
-  const scale = SCALES[song.scale] || SCALES.major;
-
-
-  // drums
-  const kicks = [], snares = [], hats = [];
-  for (let bar = 0; bar < seg.measures; bar += 1) {
-    const kickSteps = style === 'march' ? [0, 4] : style === 'funk' ? [0, 3, 6] : style === 'chill' ? [0, 5] : [0, 4];
-    at(bar, kickSteps).forEach((i) => kicks.push([i, 36, 110 + Math.floor(rnd() * 10)]));
-    const snareSteps = style === 'march' ? [0, 2, 4, 6] : [2, 6];
-    at(bar, snareSteps).forEach((i) => snares.push([i, snareKey, 95 + Math.floor(rnd() * 15)]));
-    const hatEvery = style === 'funk' ? 1 : 2;
-    for (let s = 0; s < 8; s += hatEvery) {
-      hats.push([bar * 8 + s, 42, s % 2 === 0 ? 80 + Math.floor(rnd() * 15) : 50 + Math.floor(rnd() * 12)]);
-    }
+  // --- melody rows: up to two, re-rolled from lead+comp+pad pools
+  const melodic = song.tracks.filter((t) =>
+    t.sound.kind === 'gm' && !(t.sound.program >= 32 && t.sound.program <= 39));
+  const melodyIds = melodic.slice(0, 2).map((t) => t.id);
+  while (melodyIds.length < (chance(rng, 0.4) ? 2 : 1)) {
+    const id = addIfMissing(GM(pick(rng, POOLS.lead)));
+    if (!id) break;
+    melodyIds.push(id);
   }
-  // vary: drop a random kick per bar sometimes (funk/chill)
-  const keep = (arr) => (style === 'pop' || style === 'march' ? arr : arr.filter(() => rnd() > 0.15));
-  if (kickId) put(song, kickId, segId, keep(kicks));
-  if (snareId) put(song, snareId, segId, snares);
-  if (hatId) put(song, hatId, segId, hats);
+  const MEL = [...POOLS.lead, ...POOLS.comp, ...POOLS.pad];
+  melodyIds.forEach((id) => setSound(id, GM(pick(rng, MEL))));
 
-  // bass: chord tones on strong beats
+  if (kickId && snareId && hatId) {
+    const rows = drumRows(rng, song, seg, {
+      kick: effSound(seg, song.tracks.find((t) => t.id === kickId)).gmKey,
+      snare: effSound(seg, song.tracks.find((t) => t.id === snareId)).gmKey,
+      hat: effSound(seg, song.tracks.find((t) => t.id === hatId)).gmKey,
+      perc: percId ? effSound(seg, song.tracks.find((t) => t.id === percId)).gmKey : null,
+    }, {
+      kickKinds: g.kickKinds, snareEvery: g.snareEvery, hatDensity: g.hatDensity,
+    });
+    writeDrums(song, seg, { kickId, snareId, hatId, percId }, rows);
+  }
+
+  const prog = randomProgression(rng);
+  const bars = seg.measures;
+
   if (bassId) {
-    const bassNotes = [];
-    for (let bar = 0; bar < seg.measures; bar += 1) {
-      const degs = prog[bar % prog.length];
-
-      const steps = style === 'funk' ? [0, 3, 4, 6] : style === 'march' ? [0, 4] : [0, 2, 4, 6];
-      steps.forEach((s, k) => {
-        const deg = style === 'funk' && k % 2 === 1 ? degs[1 + (k % (degs.length - 1))] : degs[k % degs.length];
-        bassNotes.push([bar * 8 + s, inKey(song, deg, 36), 100 + Math.floor(rnd() * 12)]);
-      });
-    }
-    put(song, bassId, segId, bassNotes);
+    put(song, bassId, seg.id, bassLine(rng, song, prog, bars, {
+      kinds: used === 'chill' ? ['straight', 'sparse'] : ['straight', 'syncopated'],
+      base: 36 + int(rng, -12, 12),
+    }));
   }
 
-  // melody: scale-walking phrase, chord tones on downbeats
-  if (melodyId) {
-    const mel = [];
-    let cur = snapToScale(song, 72); // around C5
-    for (let bar = 0; bar < seg.measures; bar += 1) {
-      const degs = prog[bar % prog.length];
-      const downbeat = inKey(song, degs[Math.floor(rnd() * degs.length)], 60);
-      const steps = [];
-      for (let s = 0; s < 8; s += style === 'chill' ? 4 : style === 'march' ? 4 : 2) steps.push(s);
-      steps.forEach((s, k) => {
-        if (k === 0) {
-          mel.push([bar * 8 + s, downbeat, 90 + Math.floor(rnd() * 15)]);
-          cur = downbeat;
-        } else {
-          // stepwise walk within ±4 scale steps
-          const move = Math.floor(rnd() * 5) - 2;
-          const idx = scale.indexOf((((cur - song.key) % 12) + 12) % 12);
-          const ni = ((idx + move) % scale.length + scale.length) % scale.length;
-          cur = snapToScale(song, cur + (scale[ni] - scale[idx]));
-          mel.push([bar * 8 + s, cur, 72 + Math.floor(rnd() * 20)]);
-        }
-      });
-    }
-    put(song, melodyId, segId, mel);
-  }
+  // melody: random density 0.15-0.6, range, register, ties per call
+  melodyIds.forEach((id) => {
+    put(song, id, seg.id, melodyMotif(rng, song, {
+      bars,
+      density: 0.15 + rng() * 0.45,
+      rangeSteps: int(rng, 3, 8),
+      baseOct: pick(rng, [60, 64, 67, 72, 76]) + int(rng, -12, 12),
+      kinds: g.melodyKinds,
+      tieChance: chance(rng, 0.5) ? 0.2 : 0.08,
+      syncBase: pick(rng, [60, 67, 72, 79]),
+    }));
+  });
 
-  return { addedTracks };
+  return used;
 }

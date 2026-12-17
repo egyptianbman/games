@@ -78,7 +78,11 @@ export function dragPitchFrom(startPitch, dy, { cellSize, scalePitches: sp }) {
 //                      cell; X is the step axis, Y the PITCH axis — the hit
 //                      clamps to the stroke row, vertical travel steps the
 //                      pitch of the cells being added (paint-pitch
-//                      {indices,fromPitch,toPitch} + cell-pitch-preview)
+//                      {indices,fromPitch,toPitch} + cell-pitch-preview).
+//                      Entered cells that were ALREADY lit are foreign: never
+//                      tapped, never re-pitched. Once the stroke pitch leaves
+//                      the origin it LOCKS to the starting cell (sticky —
+//                      returning to the origin pitch does not re-widen it).
 //  - a stroke cancels when the pointer leaves the grid: erase → any exit;
 //    add → horizontal exit only (vertical travel is the pitch axis)
 
@@ -113,6 +117,7 @@ export function createGestureEngine(opts) {
         painted: new Set(), // indices already emitted during this paint drag
         startPitch: pitch != null ? pitch : 60, // stroke pitch origin (add paint)
         strokePitch: null, // current stepped pitch of the add stroke
+        locked: false, // pitch left the origin → single-block stroke
         longFired: false, longTimer: null,
       };
       press.longTimer = setTimer(() => {
@@ -151,14 +156,24 @@ export function createGestureEngine(opts) {
         if (next !== press.strokePitch) {
           const from = press.strokePitch;
           press.strokePitch = next;
+          // once the pitch leaves the stroke origin the stroke becomes
+          // single-block: only the starting cell keeps re-pitching
+          if (next !== press.startPitch) press.locked = true;
+          const idxs = press.locked ? [press.index] : [...press.painted];
           emit({ type: 'cell-pitch-preview', trackId: press.trackId, segId: press.segId,
             index: press.index, pitch: next });
           emit({ type: 'paint-pitch', trackId: press.trackId, segId: press.segId,
-            indices: [...press.painted], fromPitch: from, toPitch: next });
-          if (onPitchStep) onPitchStep(press.trackId, next, [...press.painted]);
+            indices: idxs, fromPitch: from, toPitch: next });
+          if (onPitchStep) onPitchStep(press.trackId, next, idxs);
         }
       }
-      for (const idx of [press.index, hit.index]) {
+      // entered cells: add strokes never touch notes that were already lit
+      // (foreign — the consumer skips them, so paint-pitch must not re-pitch
+      // them either); a locked stroke adds nothing beyond its origin
+      const entered = press.paint === 'add'
+        ? (press.locked || hit.lit ? [] : [hit.index])
+        : [hit.index];
+      for (const idx of [press.index, ...entered]) {
         if (!press.painted.has(idx)) {
           press.painted.add(idx);
           const it = { type: press.paint === 'add' ? 'cell-tap' : 'cell-remove',
@@ -180,7 +195,11 @@ export function createGestureEngine(opts) {
       const dy = e.clientY - p.y;
       if (Math.abs(dx) >= DRAG_PX || Math.abs(dy) >= DRAG_PX) return;
       if (!p.cell) {
-        emit({ type: 'cell-tap', trackId: p.trackId, segId: p.segId, index: p.index, x: e.clientX, y: e.clientY });
+        const tap = { type: 'cell-tap', trackId: p.trackId, segId: p.segId, index: p.index, x: e.clientX, y: e.clientY };
+        // melodic taps carry the scale-snapped stroke origin — fixes
+        // drum→melodic section overrides whose cursor is a raw gmKey
+        if (p.melodic) tap.pitch = p.startPitch;
+        emit(tap);
         // double-tap window: cell-tap ADDS the cell; a quick second tap on it
         // should OPEN the popover, not arm the remove grace
         cancelDbl();
@@ -295,11 +314,17 @@ export function createGrid({ container, onIntent }) {
       e.preventDefault();
       const index = Number(c.dataset.i);
       const clip = track.clips[segId];
+      // effective sound of the ACTIVE segment: a drum track overridden to
+      // melodic gestures as melodic (scale-snapped pitch origin, not gmKey)
+      const segNow = view && view.song.segments.find((s) => s.id === segId);
+      const melodic = segNow ? effSound(segNow, track).kind !== 'drum' : isMelodic(track);
       gestures.pointerDown(e, {
         trackId: track.id, segId, index,
         cell: clip ? clip[index] : null,
-        melodic: isMelodic(track),
-        pitch: track.pitchCursor, // stroke-pitch origin for add-paint
+        melodic,
+        pitch: melodic && scaleP.length
+          ? nearestScalePitch(scaleP, track.pitchCursor)
+          : track.pitchCursor,
       });
     });
     cellsEl.addEventListener('pointermove', (e) => gestures.pointerMove(e));
@@ -387,7 +412,23 @@ export function createGrid({ container, onIntent }) {
       solo.title = `Solo ${track.name}`;
       mute.addEventListener('click', () => onIntent({ type: 'track-mute', trackId: track.id }));
       solo.addEventListener('click', () => onIntent({ type: 'track-solo', trackId: track.id }));
-      h.append(dot, name, mute, solo);
+      const show = document.createElement('button');
+      show.className = 'sb-show';
+      show.type = 'button';
+      show.textContent = 'Show';
+      show.title = 'Show this track in this section';
+      show.setAttribute('aria-label', `Show ${track.name} in this section`);
+      show.hidden = true; // only visible in the section-hidden stub
+      show.addEventListener('click', (e) => {
+        e.stopPropagation(); // never opens the palette
+        const v = view;
+        if (!v) return;
+        const sg = v.song.segments.find((s) => s.id === seg.id) || seg;
+        // hook for main: undo history + immediate autosave (idempotent)
+        onIntent({ type: 'track-unhide', trackId: track.id, segId: sg.id });
+        render(v);
+      });
+      h.append(dot, name, show, mute, solo);
       h.addEventListener('pointerdown', (e) => {
         // taps on the name/dot select the row; buttons keep their own clicks
         if (e.target !== h && e.target !== name && e.target !== dot) return;
@@ -409,6 +450,7 @@ export function createGrid({ container, onIntent }) {
         if ((i + 1) % STEPS_PER_MEASURE === 0) c.classList.add('measure-end');
         c.setAttribute('aria-label', `${track.name}, step ${i + 1}`);
         c.title = `${track.name}, step ${i + 1} — drag to paint or erase · right-click to edit · shade = pitch`;
+        c.dataset.baseTitle = c.title;
         cells.append(c);
         trackCells.push(c);
       }
@@ -445,14 +487,16 @@ export function createGrid({ container, onIntent }) {
           const steps = cellEls[r].length;
           const idx = Math.min(steps - 1, Math.max(0,
             Math.floor((x - rect.left) / ZOOM_SIZES[zoom])));
-          return { index: idx };
+          const el = cellEls[r][idx];
+          // lit flag: add strokes must not touch pre-existing (foreign) notes
+          return { index: idx, lit: !!(el && el.classList.contains('lit')) };
         }
         const el = document.elementFromPoint(x, y);
         const c = el && el.closest ? el.closest('.sb-cell') : null;
         if (!c) return null;
         const cellsEl = c.parentElement;
         if (!cellsEl || cellsEl.dataset.trackId !== trackId) return null;
-        return { index: Number(c.dataset.i) };
+        return { index: Number(c.dataset.i), lit: c.classList.contains('lit') };
       },
       // live label+shade updates while an add-stroke steps pitch (no re-render)
       onPitchStep: (trackId, pitch, indices) => {
@@ -488,13 +532,12 @@ export function createGrid({ container, onIntent }) {
 
     song.tracks.forEach((track, r) => {
       const row = rowEls[r];
-      if (row) {
-        row.style.display = seg.hiddenTracks.includes(track.id) ? 'none' : '';
-      }
+      const stub = seg.hiddenTracks.includes(track.id);
+      if (row) row.classList.toggle('stub', stub);
       const cells = cellEls[r];
       if (!cells) return;
       const clip = track.clips[seg.id] || [];
-      const melodic = isMelodic(track);
+      const melodic = effSound(seg, track).kind !== 'drum';
       for (let i = 0; i < cells.length; i += 1) {
         const el = cells[i];
         const cell = clip[i] || null;
@@ -503,6 +546,17 @@ export function createGrid({ container, onIntent }) {
         el.classList.toggle('melodic', melodic && lit);
         el.classList.toggle('drum', !melodic && lit);
         el.style.background = lit ? pitchShade(track, cell.pitch) : '';
+        // extend markers: ⊘ break (own note, runs stop) · ⌒ tie (held, no trigger)
+        const ext = cell && (cell.extend === 1 || cell.extend === 2) ? cell.extend : 0;
+        el.classList.toggle('brk', ext === 1);
+        el.classList.toggle('tie', ext === 2);
+        if (el.dataset.extend !== String(ext)) {
+          el.dataset.extend = String(ext);
+          const base = el.dataset.baseTitle || '';
+          el.title = ext === 1 ? `${base} — break (⊘): own note; runs stop here`
+            : ext === 2 ? `${base} — tie (⌒): held through; no new trigger`
+            : base;
+        }
         if (melodic) {
           const label = lit ? noteName(cell.pitch) : '';
           if (el.textContent !== label) el.textContent = label;
@@ -535,6 +589,8 @@ export function createGrid({ container, onIntent }) {
           const label = `${trackEmoji(eff)} ${soundLabel(eff)}`;
           if (nm.textContent !== label) nm.textContent = label;
         }
+        const sh = head.querySelector('.sb-show');
+        if (sh) sh.hidden = !stub;
       }
     });
 

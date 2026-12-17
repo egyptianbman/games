@@ -290,6 +290,10 @@ export function exportMidi(song) {
     // Channel 9 is the GM drum channel — skip it so a 10th+ melodic track
     // doesn't come back as percussion on import.
     const ch = i < 9 ? i : i + 1;
+    if (t.sound.bank) {
+      builder.addEvent(i + 1, 0, MIDIMessageTypes.controllerChange | ch, [0, t.sound.bank.msb]);
+      builder.addEvent(i + 1, 0, MIDIMessageTypes.controllerChange | ch, [32, t.sound.bank.lsb]);
+    }
     builder.programChange(0, i + 1, ch, clamp(Math.round(t.sound.program) || 0, 0, 127));
     emitCells(i + 1, ch, (segId) => t.clips[segId]);
   });

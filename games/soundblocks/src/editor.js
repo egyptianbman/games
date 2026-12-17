@@ -52,6 +52,7 @@ export function createPopover({ container, root } = {}) {
       ...(state.kind === 'melodic' ? { pitch: state.pitch } : {}),
       velocity: state.velocity,
       ramp: state.ramp,
+      extend: state.extend,
     };
   }
 
@@ -72,6 +73,7 @@ export function createPopover({ container, root } = {}) {
       pitch: opts.pitch,
       velocity: clamp(Math.round(opts.velocity) || 100, 1, 127),
       ramp: clamp(Math.round(opts.ramp) || 0, 0, 2), // 0 none · 1 cresc · 2 decresc
+      extend: clamp(Math.round(opts.extend) || 0, 0, 2), // 0 off · 1 break ⊘ · 2 tie ⌒
     };
     build();
     pop.hidden = false;
@@ -111,7 +113,10 @@ export function createPopover({ container, root } = {}) {
           b.textContent = noteName(p);
           b.setAttribute('aria-label', `Pitch ${noteName(p)}`);
           b.title = `Set pitch ${noteName(p)}`;
-          if (p === state.pitch) { b.classList.add('on'); centerKey = b; }
+          // list[ci] is state.pitch when on-scale, the NEAREST key when the
+          // pitch is off-scale (key changed under an open cell) — the strip
+          // always shows where the current note sits
+          if (state.pitch != null && p === list[ci]) { b.classList.add('on'); centerKey = b; }
           b.addEventListener('click', () => {
             state.pitch = p;
             pop.querySelectorAll('.sb-pop-key').forEach((x) => x.classList.remove('on'));
@@ -149,12 +154,45 @@ export function createPopover({ container, root } = {}) {
           x.classList.toggle('on', RAMPS[i].v === v);
           x.setAttribute('aria-pressed', String(RAMPS[i].v === v));
         });
-        if (applyCb) applyCb(payload());
+        if (applyCb) applyCb({ ...payload(), close: false });
       });
       ramp.append(b);
       return b;
     });
     pop.append(ramp);
+
+    // Extend: ⊘ break (own note, runs stop) · ⌒ tie (held, no new trigger).
+    // Live-apply like the other controls (close:false keeps the popover open).
+    const extend = document.createElement('div');
+    extend.className = 'sb-pop-ramp';
+    extend.setAttribute('role', 'group');
+    extend.setAttribute('aria-label', 'Note extension');
+    const EXTS = [
+      { v: 0, label: 'off', title: 'Normal step — runs continue through this cell' },
+      { v: 1, label: 'break ⊘', title: 'Break — own note; stops any run from merging through it' },
+      { v: 2, label: 'tie ⌒', title: 'Tie — no new trigger; the previous note is held through the step' },
+    ];
+    const extBtns = EXTS.map(({ v, label, title }) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'sb-pop-ramp-btn';
+      b.textContent = label;
+      b.title = title;
+      b.setAttribute('aria-label', title);
+      b.setAttribute('aria-pressed', String(state.extend === v));
+      if (state.extend === v) b.classList.add('on');
+      b.addEventListener('click', () => {
+        state.extend = v;
+        extBtns.forEach((x, i) => {
+          x.classList.toggle('on', EXTS[i].v === v);
+          x.setAttribute('aria-pressed', String(EXTS[i].v === v));
+        });
+        if (applyCb) applyCb({ ...payload(), close: false });
+      });
+      extend.append(b);
+      return b;
+    });
+    pop.append(extend);
 
     const row = document.createElement('div');
     row.className = 'sb-pop-row';
