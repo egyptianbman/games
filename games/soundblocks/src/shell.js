@@ -166,6 +166,11 @@ export function createShell({ root = document.body } = {}) {
   playBtn.addEventListener('click', () => {
     togglePlayCb && togglePlayCb(!playing);
   });
+  // record arm: click toggles recording (main.js owns the state machine)
+  const recordBtn = btn('● Rec', 'Record — play a section and play notes', 'sb-btn sb-rec', null);
+  let recordCb = null;
+  recordBtn.addEventListener('click', () => recordCb && recordCb());
+
 
   // play-scope caret: 'section' (default — the ACTIVE segment) | 'song'.
   // Two-item menu; picking one updates main's state and the check mark.
@@ -353,7 +358,7 @@ export function createShell({ root = document.body } = {}) {
   homeBtn.addEventListener('click', () => homeCb && homeCb());
 
   toolbar.append(
-    playBtn, scopeBtn, tempoWrap, keyScaleBtn, surpriseBtn,
+    playBtn, recordBtn, scopeBtn, tempoWrap, keyScaleBtn, surpriseBtn,
     repeatBtn, measuresBtn, undoBtn, redoBtn,
     addTrackBtn, exportBtn, importBtn2, zoomOutBtn, zoomInBtn, homeBtn,
   );
@@ -479,6 +484,12 @@ export function createShell({ root = document.body } = {}) {
       },
       onTogglePlay(f) { togglePlayCb = f; },
       onHome(f) { homeCb = f; },
+      onRecord(f) { recordCb = f; },
+      setRecording(on) {
+        recordBtn.classList.toggle('primary', !!on);
+        recordBtn.setAttribute('aria-label', on ? 'Stop recording' : 'Record — play a section and play notes');
+        recordBtn.title = on ? 'Stop recording' : 'Record — play a section and play notes';
+      },
     },
     openRepeatModal,
     openMeasuresModal,

@@ -5,7 +5,7 @@ import {
   insertSegment, duplicateSegment, removeSegment, moveSegment,
   setSegmentRepeat, setSegmentLoop, renameSegment, setSegmentMeasures,
   setCell, runLengthAt, rampLevelAt, stepSeconds, scalePitches, MAX_TRACKS,
-  deserializeSong,
+  STEPS_PER_MEASURE, deserializeSong,
 } from './model.js';
 import {
   saveAutosave, loadAutosave, saveSlot, loadSlot, deleteSlot,
@@ -19,6 +19,7 @@ import { createPalette } from './palette.js';
 import { createRail } from './rail.js';
 import { createShell } from './shell.js';
 import { importMidi, exportMidi, downloadMidi } from './midi.js';
+import { PC_KEYS, noteCells } from './recorder.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -511,9 +512,145 @@ function loadSong(song) {
   renderAll();
 }
 
+// ---------- live recording ----------
+// Arming plays the ACTIVE segment from step 0 and writes notes (MIDI or
+// computer keys a–') quantized to the step grid. Pure quantization lives in
+// recorder.js; this only owns clocks, inputs and model writes.
+const rec = {
+  armed: false,
+  segId: null,
+  trackId: null,
+  originMs: 0, // performance.now() at transport start — the grid's t=0
+  stepSec: 0.25,
+  steps: 0,
+  open: new Map(), // pitch -> { onsetMs, velocity } for held notes
+  startedTransport: false,
+  midiInputs: [],
+  watcher: 0,
+};
+
+function recNoteOn(pitch, velocity, tMs) {
+  rec.open.set(pitch, { onsetMs: tMs, velocity });
+  audition(trackById(rec.trackId, rec.segId), pitch, velocity);
+}
+
+function recNoteOff(pitch, tMs) {
+  const note = rec.open.get(pitch);
+  if (!note) return;
+  rec.open.delete(pitch);
+  const cells = noteCells(note.onsetMs, tMs, rec.originMs, rec.stepSec, rec.steps, pitch, note.velocity);
+  if (!cells.length) return;
+  // one history entry per note: anchor + its tie chain together
+  edit((s) => {
+    for (const [idx, cell] of cells) setCell(s, rec.segId, rec.trackId, idx, cell);
+  });
+}
+
+function recMidiEvent(ev) {
+  if (!rec.armed || !ev.data || ev.data.length < 2) return;
+  const [status, d1, d2 = 0] = ev.data;
+  const cmd = status & 0xf0;
+  const t = ev.timestamp > 0 ? ev.timestamp : performance.now();
+  if (cmd === 0x90 && d2 > 0) recNoteOn(d1, d2, t);
+  else if (cmd === 0x80 || (cmd === 0x90 && d2 === 0)) recNoteOff(d1, t);
+}
+
+function recKeyDown(e) {
+  if (!rec.armed || e.repeat) return;
+  const t = e.target;
+  if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
+  const pitch = PC_KEYS[e.key.toLowerCase()];
+  if (pitch === undefined) return;
+  e.preventDefault();
+  recNoteOn(pitch, 100, performance.now());
+}
+
+function recKeyUp(e) {
+  if (!rec.armed) return;
+  const pitch = PC_KEYS[e.key.toLowerCase()];
+  if (pitch === undefined) return;
+  recNoteOff(pitch, performance.now());
+}
+
+function recAttachInputs() {
+  window.addEventListener('keydown', recKeyDown);
+  window.addEventListener('keyup', recKeyUp);
+  if (typeof navigator === 'undefined' || !navigator.requestMIDIAccess) {
+    shell.toast('no MIDI device — computer keys (a–;) play notes', 'info');
+    return;
+  }
+  navigator.requestMIDIAccess({ sysex: false }).then((access) => {
+    if (!rec.armed) return; // disarmed while the permission prompt was up
+    rec.midiInputs = [...access.inputs.values()];
+    for (const input of rec.midiInputs) input.onmidimessage = recMidiEvent;
+    const name = rec.midiInputs[0]?.name;
+    shell.toast(name
+      ? `MIDI: ${name}`
+      : 'no MIDI device — computer keys (a–;) play notes', 'info');
+  }).catch(() => {
+    shell.toast('no MIDI device — computer keys (a–;) play notes', 'info');
+  });
+}
+
+function recDetachInputs() {
+  window.removeEventListener('keydown', recKeyDown);
+  window.removeEventListener('keyup', recKeyUp);
+  for (const input of rec.midiInputs) input.onmidimessage = null;
+  rec.midiInputs = [];
+}
+
+function armRecording() {
+  const seg = history.song.segments.find((s) => s.id === activeSegId);
+  if (!seg) return;
+  // target: the selected track when it lives in the active segment, else the first
+  const track = (selection && seg.tracks.find((t) => t.id === selection.trackId)) || seg.tracks[0];
+  if (!track) {
+    shell.toast('Add a track first', 'warn');
+    return;
+  }
+  if (transport.isPlaying) { transport.stop(); stopPlayhead(); } // record always starts at step 0
+  endPreview(); // recording targets the editor song, never a demo preview
+  rec.startedTransport = !transport.isPlaying;
+  rec.armed = true;
+  rec.segId = seg.id;
+  rec.trackId = track.id;
+  rec.open = new Map();
+  rec.stepSec = stepSeconds(seg);
+  rec.steps = seg.measures * STEPS_PER_MEASURE;
+  rec.originMs = performance.now();
+  transport.play({ scope: 'segment', segId: seg.id, step: 0 });
+  shell.toolbar.setPlaying(true);
+  startPlayhead();
+  shell.toolbar.setRecording(true);
+  recAttachInputs();
+  // Transport stop — user (Space/Home/load) or natural segment end — ends
+  // recording. All stop paths cancel the rAF loop, so a cheap poll beats
+  // hooking six call sites. ponytail: 50ms poll; stop-event hook if timing matters.
+  rec.watcher = setInterval(() => {
+    if (rec.armed && !transport.isPlaying) disarmRecording();
+  }, 50);
+}
+
+function disarmRecording() {
+  if (!rec.armed) return;
+  for (const [pitch, note] of [...rec.open]) recNoteOff(pitch, performance.now());
+  rec.open.clear();
+  rec.armed = false;
+  clearInterval(rec.watcher);
+  rec.watcher = 0;
+  recDetachInputs();
+  shell.toolbar.setRecording(false);
+  if (rec.startedTransport) {
+    transport.stop();
+    stopPlayhead();
+    shell.toolbar.setPlaying(false);
+  }
+}
+
 // ---------- toolbar ----------
 const tb = shell.toolbar;
 tb.onTogglePlay(() => togglePlay());
+tb.onRecord(() => { if (rec.armed) disarmRecording(); else armRecording(); });
 tb.onTempo((n) => edit((s) => {
   const seg = s.segments.find((x) => x.id === activeSegId);
   if (seg) seg.tempo = n; // v2: tempo is per-section; the toolbar edits it
@@ -755,5 +892,11 @@ window.__sb = {
   transport, engine, grid, rail, shell, popover, palette,
   renderAll, edit, loadSong, togglePlay, playFrom,
   addTrack, updateTrack, setCell,
+  get recording() {
+    return rec.armed
+      ? { segId: rec.segId, trackId: rec.trackId, originMs: rec.originMs, steps: rec.steps }
+      : null;
+  },
+  armRecording, disarmRecording,
   exportMidi, importMidi, DEMOS,
 };
