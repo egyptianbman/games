@@ -105,6 +105,8 @@ function viewNow() {
     activeSegmentId: activeSegId,
     selection,
     playhead: transport.isPlaying ? transport.position() : null,
+    recMode: rec.mode !== 'idle',
+    recTargets: rec.trackIds,
   };
 }
 
@@ -327,6 +329,14 @@ function handleGridIntent(it) {
     case 'track-solo':
       if (track) edit((s) => updateTrack(s, activeSegId, it.trackId, { solo: !track.solo }));
       break;
+    case 'rec-target': {
+      if (rec.mode !== 'pick' && rec.mode !== 'rec') break;
+      const i = rec.trackIds.indexOf(it.trackId);
+      if (i >= 0) rec.trackIds.splice(i, 1);
+      else rec.trackIds.push(it.trackId);
+      renderAll(); // targets may change mid-take; the take starts on the first note
+      break;
+    }
     default:
       break;
   }
@@ -513,13 +523,14 @@ function loadSong(song) {
 }
 
 // ---------- live recording ----------
-// Arming plays the ACTIVE segment from step 0 and writes notes (MIDI or
-// computer keys a–') quantized to the step grid. Pure quantization lives in
-// recorder.js; this only owns clocks, inputs and model writes.
+// Record mode: pick target rows (the row circles), then the FIRST note starts
+// the take — the active segment plays from step 0 with that note's onset as t=0,
+// quantized to the step grid. Pure quantization lives in recorder.js; this only
+// owns clocks, inputs and model writes.
 const rec = {
-  armed: false,
+  mode: 'idle', // 'idle' | 'pick' (choosing targets) | 'rec'
   segId: null,
-  trackId: null,
+  trackIds: [],
   originMs: 0, // performance.now() at transport start — the grid's t=0
   stepSec: 0.25,
   steps: 0,
@@ -530,8 +541,9 @@ const rec = {
 };
 
 function recNoteOn(pitch, velocity, tMs) {
+  if (rec.mode === 'pick' && !beginTake()) return; // first note starts the take
   rec.open.set(pitch, { onsetMs: tMs, velocity });
-  audition(trackById(rec.trackId, rec.segId), pitch, velocity);
+  audition(trackById(rec.trackIds[0], rec.segId), pitch, velocity);
 }
 
 function recNoteOff(pitch, tMs) {
@@ -542,12 +554,15 @@ function recNoteOff(pitch, tMs) {
   if (!cells.length) return;
   // one history entry per note: anchor + its tie chain together
   edit((s) => {
-    for (const [idx, cell] of cells) setCell(s, rec.segId, rec.trackId, idx, cell);
+    // multi-track: the same performance lands on EVERY saturated row
+    for (const tid of rec.trackIds) {
+      for (const [idx, cell] of cells) setCell(s, rec.segId, tid, idx, cell);
+    }
   });
 }
 
 function recMidiEvent(ev) {
-  if (!rec.armed || !ev.data || ev.data.length < 2) return;
+  if (rec.mode === 'idle' || !ev.data || ev.data.length < 2) return;
   const [status, d1, d2 = 0] = ev.data;
   const cmd = status & 0xf0;
   const t = ev.timestamp > 0 ? ev.timestamp : performance.now();
@@ -556,7 +571,7 @@ function recMidiEvent(ev) {
 }
 
 function recKeyDown(e) {
-  if (!rec.armed || e.repeat) return;
+  if (rec.mode === 'idle' || e.repeat) return;
   const t = e.target;
   if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
   const pitch = PC_KEYS[e.key.toLowerCase()];
@@ -566,7 +581,7 @@ function recKeyDown(e) {
 }
 
 function recKeyUp(e) {
-  if (!rec.armed) return;
+  if (rec.mode === 'idle') return;
   const pitch = PC_KEYS[e.key.toLowerCase()];
   if (pitch === undefined) return;
   recNoteOff(pitch, performance.now());
@@ -580,7 +595,7 @@ function recAttachInputs() {
     return;
   }
   navigator.requestMIDIAccess({ sysex: false }).then((access) => {
-    if (!rec.armed) return; // disarmed while the permission prompt was up
+    if (rec.mode === 'idle') return; // disarmed while the permission prompt was up
     rec.midiInputs = [...access.inputs.values()];
     for (const input of rec.midiInputs) input.onmidimessage = recMidiEvent;
     const name = rec.midiInputs[0]?.name;
@@ -599,21 +614,20 @@ function recDetachInputs() {
   rec.midiInputs = [];
 }
 
-function armRecording() {
+// The take begins on the FIRST note while in pick mode: origin = that onset, so
+// the first note lands on step 0 and the grid never scrolls before you play.
+function beginTake() {
   const seg = history.song.segments.find((s) => s.id === activeSegId);
-  if (!seg) return;
-  // target: the selected track when it lives in the active segment, else the first
-  const track = (selection && seg.tracks.find((t) => t.id === selection.trackId)) || seg.tracks[0];
-  if (!track) {
-    shell.toast('Add a track first', 'warn');
-    return;
+  if (!seg) return false;
+  if (!rec.trackIds.length) {
+    shell.toast('Click a circle to pick what to record into', 'warn');
+    return false;
   }
-  if (transport.isPlaying) { transport.stop(); stopPlayhead(); } // record always starts at step 0
+  if (transport.isPlaying) { transport.stop(); stopPlayhead(); } // record starts at step 0
   endPreview(); // recording targets the editor song, never a demo preview
-  rec.startedTransport = !transport.isPlaying;
-  rec.armed = true;
+  rec.startedTransport = true;
+  rec.mode = 'rec';
   rec.segId = seg.id;
-  rec.trackId = track.id;
   rec.open = new Map();
   rec.stepSec = stepSeconds(seg);
   rec.steps = seg.measures * STEPS_PER_MEASURE;
@@ -622,20 +636,37 @@ function armRecording() {
   shell.toolbar.setPlaying(true);
   startPlayhead();
   shell.toolbar.setRecording(true);
-  recAttachInputs();
+  renderAll();
   // Transport stop — user (Space/Home/load) or natural segment end — ends
   // recording. All stop paths cancel the rAF loop, so a cheap poll beats
   // hooking six call sites. ponytail: 50ms poll; stop-event hook if timing matters.
   rec.watcher = setInterval(() => {
-    if (rec.armed && !transport.isPlaying) disarmRecording();
+    if (rec.mode === 'rec' && !transport.isPlaying) disarmRecording();
   }, 50);
+  return true;
+}
+
+// E2E/default entry: explicit target ids, else selected-or-first; starts now.
+function armRecording(ids) {
+  const seg = history.song.segments.find((s) => s.id === activeSegId);
+  const tracks = seg?.tracks || [];
+  if (!tracks.length) {
+    shell.toast('Add a track first', 'warn');
+    return;
+  }
+  const fallback = (selection && tracks.find((t) => t.id === selection.trackId)) || tracks[0];
+  rec.mode = 'pick';
+  rec.trackIds = ids ?? [fallback.id];
+  recAttachInputs();
+  beginTake();
 }
 
 function disarmRecording() {
-  if (!rec.armed) return;
+  if (rec.mode === 'idle') return;
   for (const [pitch, note] of [...rec.open]) recNoteOff(pitch, performance.now());
   rec.open.clear();
-  rec.armed = false;
+  rec.mode = 'idle';
+  rec.trackIds = [];
   clearInterval(rec.watcher);
   rec.watcher = 0;
   recDetachInputs();
@@ -645,12 +676,26 @@ function disarmRecording() {
     stopPlayhead();
     shell.toolbar.setPlaying(false);
   }
+  rec.startedTransport = false;
+  renderAll();
 }
 
 // ---------- toolbar ----------
 const tb = shell.toolbar;
 tb.onTogglePlay(() => togglePlay());
-tb.onRecord(() => { if (rec.armed) disarmRecording(); else armRecording(); });
+tb.onRecord(() => {
+  if (rec.mode !== 'idle') { disarmRecording(); return; }
+  const tracks = history.song.segments.find((s) => s.id === activeSegId)?.tracks || [];
+  if (!tracks.length) { shell.toast('Add a track first', 'warn'); return; }
+  rec.mode = 'pick';
+  rec.trackIds = tracks.length === 1 ? [tracks[0].id] : [];
+  recAttachInputs();
+  shell.toolbar.setRecording(true); // lit button = record mode on, waiting for a note
+  renderAll();
+  if (rec.trackIds.length !== 1) {
+    shell.toast('Click circles to pick rows — recording starts on your first note', 'info');
+  }
+});
 tb.onTempo((n) => edit((s) => {
   const seg = s.segments.find((x) => x.id === activeSegId);
   if (seg) seg.tempo = n; // v2: tempo is per-section; the toolbar edits it
@@ -893,8 +938,8 @@ window.__sb = {
   renderAll, edit, loadSong, togglePlay, playFrom,
   addTrack, updateTrack, setCell,
   get recording() {
-    return rec.armed
-      ? { segId: rec.segId, trackId: rec.trackId, originMs: rec.originMs, steps: rec.steps }
+    return rec.mode === 'rec'
+      ? { segId: rec.segId, trackIds: rec.trackIds, originMs: rec.originMs, steps: rec.steps }
       : null;
   },
   armRecording, disarmRecording,

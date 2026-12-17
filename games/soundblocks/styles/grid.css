@@ -106,6 +106,13 @@
   box-shadow: 0 0 6px currentColor;
 }
 
+/* record pick/rec mode: faded = not a target; ringed = saturated target */
+.sb-dot-dim { opacity: 0.25; }
+.sb-dot-sel {
+  opacity: 1;
+  box-shadow: 0 0 0 2px var(--sb-panel, #12121f), 0 0 0 3px #fff;
+}
+
 .sb-trackname {
   flex: 1 1 auto;
   min-width: 0;
@@ -524,5 +531,7 @@
   .sb-cell.lit,
   .sb-cell.playhead { box-shadow: none; }
   .sb-dot { box-shadow: none; }
+  /* the target ring carries state, not motion — keep it under reduced motion */
+  .sb-dot.sb-dot-sel { box-shadow: 0 0 0 2px #fff; }
   * { transition: none !important; }
 }

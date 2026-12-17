@@ -1,7 +1,7 @@
 // SoundBlocks — step-grid view. Renders ONLY the active segment's tracks.
 // Emits intents:
 //   cell-tap | cell-remove | cell-open | cell-pitch-preview | cell-pitch
-//   play-from | track-header | track-mute | track-solo
+//   play-from | track-header | track-mute | track-solo | rec-target
 // Pure helpers (noteName, scalePitches, dragPitchFrom, rowPitchOrigin) and the
 // gesture engine are exported for headless tests; DOM wiring is a thin layer.
 
@@ -306,7 +306,7 @@ function soundLabel(sound) {
 
 export function createGrid({ container, onIntent }) {
   let zoom = 1;
-  let view = null; // { song, activeSegmentId, selection, playhead }
+  let view = null; // { song, activeSegmentId, selection, playhead, recMode, recTargets }
   let structKey = '';
   let scaleP = [];
   let gestures = null;
@@ -457,6 +457,12 @@ export function createGrid({ container, onIntent }) {
       solo.addEventListener('click', () => onIntent({ type: 'track-solo', trackId: track.id }));
       h.append(dot, name, mute, solo);
       h.addEventListener('pointerdown', (e) => {
+        // record pick/rec mode: the dot toggles this row as a record target
+        if (e.target === dot && view && view.recMode) {
+          e.stopPropagation();
+          onIntent({ type: 'rec-target', trackId: track.id });
+          return;
+        }
         // taps on the name/dot select the row; buttons keep their own clicks
         if (e.target !== h && e.target !== name && e.target !== dot) return;
         onIntent({ type: 'track-header', trackId: track.id });
@@ -624,6 +630,13 @@ export function createGrid({ container, onIntent }) {
         if (nm) {
           const label = `${trackEmoji(track.sound)} ${soundLabel(track.sound)}`;
           if (nm.textContent !== label) nm.textContent = label;
+        }
+        // record pick/rec mode: faded = not a target, ringed = target
+        const dot = head.querySelector('.sb-dot');
+        if (dot) {
+          const target = !!view.recMode && (view.recTargets || []).includes(track.id);
+          dot.classList.toggle('sb-dot-dim', !!view.recMode && !target);
+          dot.classList.toggle('sb-dot-sel', target);
         }
       }
     });
