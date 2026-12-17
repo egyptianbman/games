@@ -522,4 +522,21 @@ withFakeTimers((tick) => {
   tr.stop();
 });
 
+// ── playhead follows the AUDIBLE clock: outputLatency shifts the highlight ──
+withFakeTimers((tick) => {
+  const song = fixture({ tempo: 120, tracks: [{ kind: 'gm', program: 0, cells: { 0: [60, 100] } }] });
+  const engine = fakeEngine();
+  engine.outputLatency = 0.5; // 2 steps at 120bpm (step = 0.25 s)
+  const tr = createTransport({ getSong: () => song, engine });
+  tr.play();
+  tick();
+  // 0.5 s of real time has passed, but only 0 s of it has been heard
+  engine.advance(0.5); tick();
+  assert.equal(tr.position().index, 0, 'highlight waits for the audio to arrive');
+  engine.advance(0.25); tick();
+  assert.equal(tr.position().index, 1, 'highlight advances once latency is paid');
+  tr.stop();
+});
+
+
 console.log('scheduler.test.js: all tests passed');

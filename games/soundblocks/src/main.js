@@ -48,7 +48,7 @@ try {
   console.warn('[soundblocks] engine boot failed — running silent', e);
   engine = {
     silent: true, ready: Promise.resolve(), ensureContext() {}, now: () => 0,
-    scheduleNote() {}, setTrackVolume() {}, setMasterVolume() {}, dispose() {},
+    scheduleNote() {}, noteOn() {}, noteOff() {}, setTrackVolume() {}, setMasterVolume() {}, dispose() {},
   };
 }
 if (engine.silent) {
@@ -534,7 +534,7 @@ const rec = {
   originMs: 0, // performance.now() at transport start — the grid's t=0
   stepSec: 0.25,
   steps: 0,
-  open: new Map(), // pitch -> { onsetMs, velocity } for held notes
+  open: new Map(), // pitch -> { onsetMs, velocity, channel } for held (sustaining) notes
   startedTransport: false,
   midiInputs: [],
   watcher: 0,
@@ -542,14 +542,43 @@ const rec = {
 
 function recNoteOn(pitch, velocity, tMs) {
   if (rec.mode === 'pick' && !beginTake()) return; // first note starts the take
-  rec.open.set(pitch, { onsetMs: tMs, velocity });
-  audition(trackById(rec.trackIds[0], rec.segId), pitch, velocity);
+  if (rec.open.has(pitch)) return; // already held — a retrigger must not stack a voice
+  const channel = liveNoteOn(trackById(rec.trackIds[0], rec.segId), pitch, velocity);
+  rec.open.set(pitch, { onsetMs: tMs, velocity, channel });
+}
+
+// Piano-like live note: starts immediately (ctx.currentTime — no quantization,
+// no lookahead queue) and SUSTAINS until liveNoteOff. Returns the synth
+// channel (or null when the note can't sound) for the matching note-off.
+function liveNoteOn(track, pitch, velocity) {
+  if (!ready || !track) return null;
+  const song = songProvider();
+  const seg = song.segments.find((x) => x.id === rec.segId);
+  if (!seg) return null;
+  const idx = seg.tracks.indexOf(track);
+  if (idx === -1) return null;
+  const sound = track.sound;
+  const melodic = sound.kind !== 'drum';
+  const channel = channelFor(idx, { sound });
+  engine.noteOn({
+    channel,
+    program: melodic ? sound.program : undefined,
+    bank: melodic ? sound.bank : undefined,
+    pitch,
+    velocity,
+  });
+  return channel;
+}
+
+function liveNoteOff(channel, pitch) {
+  if (channel != null) engine.noteOff({ channel, pitch });
 }
 
 function recNoteOff(pitch, tMs) {
   const note = rec.open.get(pitch);
   if (!note) return;
   rec.open.delete(pitch);
+  liveNoteOff(note.channel, pitch); // stop the sustained voice on key/MIDI release
   const cells = noteCells(note.onsetMs, tMs, rec.originMs, rec.stepSec, rec.steps, pitch, note.velocity);
   if (!cells.length) return;
   // one history entry per note: anchor + its tie chain together
@@ -625,6 +654,8 @@ function beginTake() {
   }
   if (transport.isPlaying) { transport.stop(); stopPlayhead(); } // record starts at step 0
   endPreview(); // recording targets the editor song, never a demo preview
+  engine.ensureContext(); // cold start: resume a suspended ctx under this trusted gesture
+  ensureAudioReady(); // soundfont may still be decoding; first notes wait for it
   rec.startedTransport = true;
   rec.mode = 'rec';
   rec.segId = seg.id;
@@ -690,6 +721,7 @@ tb.onRecord(() => {
   rec.mode = 'pick';
   rec.trackIds = tracks.length === 1 ? [tracks[0].id] : [];
   recAttachInputs();
+  engine.ensureContext(); // the Record click is a trusted gesture — resume audio here
   shell.toolbar.setRecording(true); // lit button = record mode on, waiting for a note
   renderAll();
   if (rec.trackIds.length !== 1) {

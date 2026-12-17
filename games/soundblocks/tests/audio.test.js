@@ -11,6 +11,10 @@ assert.equal(engine.silent, true, 'createEngine must degrade silently without We
 await engine.ready; // resolves immediately when silent
 engine.ensureContext();
 engine.scheduleNote({ channel: 0, program: 0, pitch: 60, velocity: 100, startSec: 0, durationSec: 0.2 });
+// live sustained-note API must also degrade to safe no-ops when silent
+engine.noteOn({ channel: 0, program: 0, pitch: 60, velocity: 100 });
+engine.noteOff({ channel: 0, pitch: 60 });
+assert.equal(engine.outputLatency, 0, 'silent engine reports zero latency');
 engine.setTrackVolume(0, 0.5);
 engine.setMasterVolume(0.8);
 engine.stopAll(); // silent engine: must no-op safely

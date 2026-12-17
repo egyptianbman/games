@@ -148,8 +148,11 @@ export function createTransport({ getSong, engine }) {
     if (!playing) return;
     const song = getSong();
     const now = engine.now();
+    // Audible clock: audio scheduled at T reaches the speakers outputLatency
+    // later, so the live cursor (what the user SEES) runs on now - latency.
+    const heard = now - (engine.outputLatency ?? 0);
     if (live && live.segIdx < song.segments.length
-        && now >= live.passStart + passDur(live)) {
+        && heard >= live.passStart + passDur(live)) {
       advance(live);
     }
     if (live && (live.done || live.segIdx >= song.segments.length)) {
@@ -214,7 +217,9 @@ export function createTransport({ getSong, engine }) {
       const seg = song.segments[live.segIdx];
       if (!seg) return null; // segment deleted under a running transport
       const steps = seg.measures * STEPS_PER_MEASURE;
-      const index = Math.min(steps - 1, Math.max(0, Math.floor((engine.now() - live.passStart) / live.sd)));
+      // same audible clock as tick(): the highlight matches the HEARD audio,
+      // not the scheduling clock (fake engines without outputLatency → 0)
+      const index = Math.min(steps - 1, Math.max(0, Math.floor(((engine.now() - (engine.outputLatency ?? 0)) - live.passStart) / live.sd)));
       return { segmentId: seg.id, index, passIndex: live.passIndex, segmentCount: song.segments.length };
     },
     channelFor,

@@ -14,7 +14,7 @@
 // + one constructor call.
 // EXACT CONSTRUCTION (verified):
 //
-//   const ctx = new AudioContext();               // created here; resumed ONLY
+//   const ctx = new AudioContext({ latencyHint: 'interactive' }); // created here; resumed ONLY
 //                                                 // in a user gesture (iOS)
 //   await ctx.audioWorklet.addModule(
 //     new URL('../vendor/spessasynth/lib/spessasynth_processor.min.js', import.meta.url));
@@ -87,7 +87,7 @@ export async function createEngine({ onProgress } = {}) {
   let synth = null;
   let masterGain = null;
   try {
-    ctx = new AudioContext(); // never resumed here — see ensureContext()
+    ctx = new AudioContext({ latencyHint: 'interactive' }); // never resumed here — see ensureContext()
     // WorkletSynthesizer requires its processor registered in THIS context
     // before the AudioWorkletNode is constructed. addModule works on a
     // suspended context (module load needs no audio thread).
@@ -110,6 +110,27 @@ export async function createEngine({ onProgress } = {}) {
   const lastProgram = new Map();  // channel → program last sent (dedupe)
   const lastBank = new Map();  // channel → {msb,lsb} bank-select last sent (dedupe)
   const trackVolumes = new Map(); // channel → desired 0..1 gain
+
+  const nowSec = () => (ctx ? ctx.currentTime : 0);
+
+  /** Program/bank select with per-channel dedupe (shared by scheduleNote and noteOn). */
+  function sendProgram(channel, program, bank, timeOpts) {
+    const b = bank || { msb: 0, lsb: 0 };
+    const prevBank = lastBank.get(channel);
+    if (!prevBank || prevBank.msb !== b.msb || prevBank.lsb !== b.lsb) {
+      lastBank.set(channel, bank || null);
+      lastProgram.delete(channel); // a program change must follow any bank switch
+      if (bank || prevBank) { // never-banked channels skip the one-time 0,0 reset
+        synth.sendMessage?.([0xb0 | channel, 0, b.msb], undefined, timeOpts);
+        synth.sendMessage?.([0xb0 | channel, 32, b.lsb], undefined, timeOpts);
+      }
+    }
+    if (program !== undefined && program !== null
+        && lastProgram.get(channel) !== program) {
+      lastProgram.set(channel, program);
+      synth.programChange(channel, program, timeOpts);
+    }
+  }
 
   function applyTrackVolume(channel) {
     if (silent) return;
@@ -141,7 +162,16 @@ export async function createEngine({ onProgress } = {}) {
 
     /** ctx.currentTime — the timebase for scheduleNote startSec/durationSec. */
     now() {
-      return ctx ? ctx.currentTime : 0;
+      return nowSec();
+    },
+
+    /**
+     * Speaker latency in seconds: delay between a note's scheduled time and
+     * it reaching the speakers. RUNTIME-MEASURED (PipeWire can report
+     * 50–200 ms); visuals compensate with it so highlight matches heard audio.
+     */
+    get outputLatency() {
+      return ctx ? (ctx.outputLatency || ctx.baseLatency || 0) : 0;
     },
 
     /**
@@ -152,26 +182,30 @@ export async function createEngine({ onProgress } = {}) {
      */
     scheduleNote({ channel, program, pitch, velocity, startSec, durationSec, bank }) {
       if (silent) return;
-      const timeOpts = { time: startSec };
-      const b = bank || { msb: 0, lsb: 0 };
-      const prevBank = lastBank.get(channel);
-      if (!prevBank || prevBank.msb !== b.msb || prevBank.lsb !== b.lsb) {
-        lastBank.set(channel, bank || null);
-        lastProgram.delete(channel); // a program change must follow any bank switch
-        if (bank || prevBank) { // never-banked channels skip the one-time 0,0 reset
-          synth.sendMessage?.([0xb0 | channel, 0, b.msb], undefined, timeOpts);
-          synth.sendMessage?.([0xb0 | channel, 32, b.lsb], undefined, timeOpts);
-        }
-      }
-      if (program !== undefined && program !== null
-          && lastProgram.get(channel) !== program) {
-        lastProgram.set(channel, program);
-        synth.programChange(channel, program, timeOpts);
-      }
+      sendProgram(channel, program, bank, { time: startSec });
       if (pitch === undefined || pitch === null) return;
-      synth.noteOn(channel, pitch, velocity, timeOpts);
+      synth.noteOn(channel, pitch, velocity, { time: startSec });
       synth.noteOff(channel, pitch, { time: startSec + durationSec });
       applyTrackVolume(channel);
+    },
+
+    /**
+     * LIVE note: starts at ctx.currentTime and SUSTAINS until noteOff() —
+     * no scheduled note-off. For immediate playing (rec-mode keys/MIDI,
+     * audition); recorded-cell playback keeps using scheduleNote().
+     */
+    noteOn({ channel, program, pitch, velocity, bank }) {
+      if (silent) return;
+      sendProgram(channel, program, bank, { time: nowSec() });
+      if (pitch === undefined || pitch === null) return;
+      synth.noteOn(channel, pitch, velocity, { time: nowSec() });
+      applyTrackVolume(channel);
+    },
+
+    /** Release a live noteOn voice (immediate). */
+    noteOff({ channel, pitch }) {
+      if (silent) return;
+      synth.noteOff(channel, pitch, { time: nowSec() });
     },
 
     /**
