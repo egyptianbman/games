@@ -7,24 +7,28 @@
 // lands inside the horizon, re-reading getSong() every tick, so mid-playback
 // cell/track edits sound within ≤HORIZON. Tempo is still re-read at pass
 // boundaries only (a step grid must not shift under an in-flight pass).
-// ponytail: getSong() may be swapped mid-play (undo/load). A shorter segment
-// list makes the cursor run off the end, which stops playback cleanly; a full
-// song swap under a running transport is main.js's problem (stop, swap, play).
+//
+// Play scope: 'segment' (default) plays one segment honoring its repeat/loop
+// then stops; 'song' walks every segment in order, then stops at the end.
+// ponytail: getSong() may be swapped mid-play (undo/load). A different
+// segment count makes the cursor run off the end, which stops playback
+// cleanly; a full song swap under a running transport is main.js's problem
+// (stop, swap, play).
 
-import { STEPS_PER_MEASURE, runLengthAt, effSound } from './model.js';
+import {
+  STEPS_PER_MEASURE, runLengthAt, rampAnchorAt, RAMP_WINDOW, stepSeconds,
+} from './model.js';
 import { MIDI_DRUM_CHANNEL } from '../vendor/spessasynth/core/index.js';
 
 export const TICK_MS = 25;      // timer interval
 export const HORIZON_S = 0.1;   // schedule everything within this window
 
-/** Dynamics ramps: velocity multipliers for the 4-note window that starts
- *  on a ramped note (the ramped note + the next 3 notes of that channel). */
+/** Dynamics ramps: velocity multipliers shaping the anchor note's own voice
+ *  across its RAMP_WINDOW steps (round-7 semantics: window cells are
+ *  consumed; the anchor sustains with these velocities, one per step). */
 const RAMP_MULT = { 1: [0.25, 0.5, 0.75, 1], 2: [1, 0.75, 0.5, 0.25] };
 
 const clamp127 = (v) => Math.min(127, Math.max(1, Math.round(v)));
-
-/** Per-section tempo override; undefined/0/non-positive → song.tempo. */
-const segTempo = (song, seg) => (seg && seg.tempo > 0 ? seg.tempo : song.tempo);
 
 /** Pure channel assignment: drums → 9; melodic → track index skipping 9. */
 export function channelFor(index, track) {
@@ -34,7 +38,8 @@ export function channelFor(index, track) {
 
 /**
  * @param {{ getSong: () => object, engine: object }} deps
- * @returns {{ play(from?: {segId: string, step: number}): void,
+ * @returns {{ play(from?: {segId?: string, step?: number,
+ *                          scope?: 'segment'|'song'}): void,
  *             stop(): void, isPlaying: boolean,
  *             position(): null | { segmentId: string, index: number,
  *                                  passIndex: number, segmentCount: number },
@@ -45,18 +50,20 @@ export function createTransport({ getSong, engine }) {
   let timer = null;
   let live = null;   // cursor: the pass currently sounding (drives position())
   let sched = null;  // cursor: next STEP to schedule (runs ahead by HORIZON)
-  const rampWindow = new Map(); // channel → {kind: 1|2, n} — open 4-note dynamics ramp
-  let lastSong = null; // song identity: undo/swap clears ramp windows
+  let scope = 'segment';
 
-  const stepDur = (tempo) => 60 / tempo / 2;
+  /** Step clock frozen per pass: tempo is re-read at boundaries only, so a
+   *  mid-pass tempo edit never shifts the in-flight step grid. */
+  const stepDur = (seg) => stepSeconds(seg);
 
   function passDur(cur) {
     const seg = getSong().segments[cur.segIdx];
-    return seg.measures * STEPS_PER_MEASURE * stepDur(cur.tempo);
+    return seg.measures * STEPS_PER_MEASURE * cur.sd;
   }
 
   /** Advance a cursor to the next pass; tempo re-read at every boundary.
-   *  Past the last segment the song wraps (whole-song auto-loop). */
+   *  Sets cur.done when this scope has played out (segment: repeat done;
+   *  song: past the last segment). Loop segments never finish. */
   function advance(cur) {
     cur.passStart += passDur(cur);
     cur.passIndex += 1;
@@ -64,23 +71,27 @@ export function createTransport({ getSong, engine }) {
     const seg = song.segments[cur.segIdx];
     if (cur.passIndex >= (seg.loop ? Infinity : seg.repeat)) {
       cur.passIndex = 0;
-      cur.segIdx += 1;
-      if (cur.segIdx >= song.segments.length) cur.segIdx = 0; // auto-loop
+      if (scope === 'song') {
+        cur.segIdx += 1;
+        if (cur.segIdx >= song.segments.length) { cur.done = true; return; }
+      } else {
+        cur.done = true; // single-segment scope: repeats exhausted
+        return;
+      }
     }
-    cur.tempo = segTempo(song, song.segments[cur.segIdx]);
+    cur.sd = stepDur(getSong().segments[cur.segIdx]);
     cur.runUntil = null; // legato runs never cross a pass boundary
   }
 
   function scheduleStep(cur) {
     const song = getSong();
     const seg = song.segments[cur.segIdx];
-    const sd = stepDur(cur.tempo);
+    const sd = cur.sd;
     const startSec = cur.passStart + cur.stepIndex * sd;
-    const anySolo = song.tracks.some((t) => t.solo);
-    song.tracks.forEach((track, i) => {
+    const anySolo = seg.tracks.some((t) => t.solo);
+    seg.tracks.forEach((track, i) => {
       if (track.mute || (anySolo && !track.solo)) return;
-      if (seg.hiddenTracks?.includes(track.id)) return; // hidden in this section
-      const sound = effSound(seg, track);
+      const sound = track.sound;
       const channel = channelFor(i, { sound });
       const melodic = sound.kind !== 'drum';
       if (melodic && cur.runUntil && cur.stepIndex < (cur.runUntil.get(channel) || 0)) return;
@@ -88,31 +99,34 @@ export function createTransport({ getSong, engine }) {
       // repeats are free and mid-pass instrument edits take effect within
       // the 100 ms horizon (play-from mid-pass gets its first-pass program).
       if (melodic) engine.scheduleNote({ channel, program: sound.program, bank: sound.bank, startSec });
-      const clip = track.clips[seg.id] || [];
+      const clip = track.clip || [];
       const cell = clip[cur.stepIndex];
       if (!cell) return;
+      if (rampAnchorAt(clip, cur.stepIndex) !== -1) return; // consumed by a ramp window
       if (cell.extend === 2) return; // tie: held by the previous note's lookahead
-      // A ramped note opens a 4-note window on its channel; every note in
-      // the window takes the position's multiplier (gaps don't advance it).
+      // Ramped anchor: ONE voice sustaining across its RAMP_WINDOW steps,
+      // one note per step at the ramp velocity (the painted window cells
+      // above are consumed and stay silent).
       if (cell.ramp === 1 || cell.ramp === 2) {
-        rampWindow.set(channel, { kind: cell.ramp, n: 0 });
-      }
-      let velocity = cell.velocity;
-      const win = rampWindow.get(channel);
-      if (win) {
-        velocity = clamp127(velocity * RAMP_MULT[win.kind][Math.min(win.n, 3)]);
-        win.n += 1;
-        if (win.n >= 4) rampWindow.delete(channel);
+        const mult = RAMP_MULT[cell.ramp];
+        for (let k = 0; k < RAMP_WINDOW; k += 1) {
+          engine.scheduleNote({
+            channel, pitch: cell.pitch,
+            velocity: clamp127(cell.velocity * mult[k]),
+            startSec: startSec + k * sd, durationSec: sd,
+          });
+        }
+        return;
       }
       // Legato: consecutive same-pitch cells merge into ONE note spanning
-      // the run (playback only — exportMidi keeps per-cell notes). Drums stay
-      // per-hit transients: a merged drum "run" would lose every attack.
+      // the run (playback only). Drums stay per-hit transients: a merged
+      // drum "run" would lose every attack.
       const run = melodic ? runLengthAt(clip, cur.stepIndex) : 1;
       let durSteps = run; // ties after the run hold this note through them
       for (let t = cur.stepIndex + run; clip[t]?.extend === 2; t += 1) durSteps += 1;
       const durationSec = durSteps > 1 ? sd * durSteps : (melodic ? sd * 0.9 : sd);
       engine.scheduleNote({
-        channel, pitch: cell.pitch, velocity, startSec, durationSec,
+        channel, pitch: cell.pitch, velocity: cell.velocity, startSec, durationSec,
       });
       if (melodic && durSteps > 1) (cur.runUntil ??= new Map()).set(channel, cur.stepIndex + durSteps);
     });
@@ -124,7 +138,8 @@ export function createTransport({ getSong, engine }) {
     let steps = getSong().segments[cur.segIdx].measures * STEPS_PER_MEASURE;
     while (cur.stepIndex >= steps) {
       cur.stepIndex -= steps;
-      advance(cur); // pass boundary: loop/repeat + tempo re-read
+      advance(cur); // pass boundary: loop/repeat + scope end + tempo re-read
+      if (cur.done) return;
       steps = getSong().segments[cur.segIdx].measures * STEPS_PER_MEASURE;
     }
   }
@@ -132,24 +147,20 @@ export function createTransport({ getSong, engine }) {
   function tick() {
     if (!playing) return;
     const song = getSong();
-    if (song !== lastSong) {
-      lastSong = song;
-      rampWindow.clear();
-      if (live) live.runUntil = null;
-      if (sched) sched.runUntil = null;
-    }
     const now = engine.now();
-    while (live && live.segIdx < song.segments.length && now >= live.passStart + passDur(live)) {
+    if (live && live.segIdx < song.segments.length
+        && now >= live.passStart + passDur(live)) {
       advance(live);
     }
-    if (live && live.segIdx >= song.segments.length) { // song played out
-      stop();
+    if (live && (live.done || live.segIdx >= song.segments.length)) {
+      stop(); // scope played out (or segment deleted under a running transport)
       return;
     }
-    while (sched && sched.segIdx < song.segments.length) {
-      const stepStart = sched.passStart + sched.stepIndex * stepDur(sched.tempo);
+    while (sched && !sched.done && sched.segIdx < song.segments.length) {
+      const stepStart = sched.passStart + sched.stepIndex * sched.sd;
       if (stepStart >= now + HORIZON_S) break;
-      scheduleStep(sched); advanceStep(sched);
+      scheduleStep(sched);
+      advanceStep(sched);
     }
   }
 
@@ -160,12 +171,12 @@ export function createTransport({ getSong, engine }) {
       clearInterval(timer);
       timer = null;
     }
-    rampWindow.clear();
     playing = false;
     live = sched = null;
   }
 
-  /** play({segId, step}) starts at that segment/step; no arg = beginning. */
+  /** play({segId, step, scope}) — segId/step pick the start point (default:
+   *  song beginning); scope: 'segment' (default) or 'song'. */
   function play(from) {
     if (playing) return;
     const song = getSong();
@@ -180,13 +191,13 @@ export function createTransport({ getSong, engine }) {
         stepIndex = Math.min(steps - 1, Math.max(0, Math.round(Number(from.step)) || 0));
       }
     }
+    scope = from?.scope === 'song' ? 'song' : 'segment';
     playing = true;
-    const tempo = segTempo(song, song.segments[segIdx]);
+    const seg = song.segments[segIdx];
+    const sd = stepDur(seg);
     // passStart back-dates so position() reports stepIndex at t=now.
-    const passStart = engine.now() - stepIndex * stepDur(tempo);
-    const cursor = () => ({ segIdx, passIndex: 0, stepIndex, passStart, tempo, runUntil: null });
-    rampWindow.clear();
-    lastSong = song;
+    const passStart = engine.now() - stepIndex * sd;
+    const cursor = () => ({ segIdx, passIndex: 0, stepIndex, passStart, sd, done: false, runUntil: null });
     live = cursor();
     sched = cursor();
     timer = setInterval(tick, TICK_MS);
@@ -202,9 +213,8 @@ export function createTransport({ getSong, engine }) {
       const song = getSong();
       const seg = song.segments[live.segIdx];
       if (!seg) return null; // segment deleted under a running transport
-      const sd = stepDur(live.tempo);
       const steps = seg.measures * STEPS_PER_MEASURE;
-      const index = Math.min(steps - 1, Math.max(0, Math.floor((engine.now() - live.passStart) / sd)));
+      const index = Math.min(steps - 1, Math.max(0, Math.floor((engine.now() - live.passStart) / live.sd)));
       return { segmentId: seg.id, index, passIndex: live.passIndex, segmentCount: song.segments.length };
     },
     channelFor,

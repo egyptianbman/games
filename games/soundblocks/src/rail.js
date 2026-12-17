@@ -31,23 +31,15 @@ export function modelIndexFor(fromIndex, dropIndex) {
 export function menuActions(seg) {
   const id = seg.id;
   return [
-    { label: 'Measures: 2 bars', intent: { type: 'setMeasures', id, measures: 2 } },
-    { label: 'Measures: 4 bars', intent: { type: 'setMeasures', id, measures: 4 } },
-    { label: 'Measures: 8 bars', intent: { type: 'setMeasures', id, measures: 8 } },
-    ...[1, 2, 3, 4, 5, 6, 7, 8].map((n) => ({
-      label: `Repeat ×${n}`,
-      intent: { type: 'setRepeat', id, n },
-    })),
-    { label: seg.loop ? 'Loop: off' : 'Loop: on', intent: { type: 'toggleLoop', id } },
-    { label: 'Play from this section', intent: { type: 'play-section', segId: id } },
-    { label: 'Section tempo…', intent: { type: 'section-tempo', segId: id, tempo: undefined } },
+    // (round 7: "Play from this section" and "Section tempo…" died — play
+    // scope lives in the toolbar caret; tempo is the toolbar's segment input)
     { label: 'Duplicate', intent: { type: 'duplicate', id } },
     { label: 'Rename…', intent: { type: 'rename', id, name: null } },
     { label: 'Delete', intent: { type: 'remove', id } },
   ];
 }
 
-/** Chip tempo-badge text; null when the section follows the song tempo. */
+/** Chip tempo-badge text (tempo is per-section now, always set). */
 export function tempoBadge(seg) {
   return seg.tempo > 0 ? String(seg.tempo) : null;
 }
@@ -84,21 +76,6 @@ export function createRail({ container, onIntent }) {
       btn.textContent = action.label;
       btn.addEventListener('click', () => {
         const intent = action.intent;
-        if (intent.type === 'section-tempo') {
-          // tempo: undefined is the "needs a prompt" sentinel (like rename's name:null)
-          const raw = window.prompt(
-            'Tempo for this section (blank = follow song tempo)',
-            seg.tempo > 0 ? String(seg.tempo) : '',
-          );
-          if (raw === null) return closeMenu();
-          const trimmed = raw.trim();
-          if (!trimmed) { onIntent({ type: 'section-tempo', segId: seg.id, tempo: 0 }); return closeMenu(); }
-          const n = Number(trimmed);
-          if (Number.isInteger(n) && n >= 1 && n <= 300) {
-            onIntent({ type: 'section-tempo', segId: seg.id, tempo: n });
-          }
-          return closeMenu();
-        }
         if (intent.name === null) {
           const name = window.prompt('Section name:', seg.name);
           if (!name || !name.trim()) return closeMenu();
@@ -168,7 +145,7 @@ export function createRail({ container, onIntent }) {
       const tp = document.createElement('span');
       tp.className = 'sb-chip sb-rail-tempo';
       tp.textContent = tempo;
-      tp.title = `Section tempo override: ${tempo} BPM (this section only)`;
+      tp.title = `Section tempo: ${tempo} BPM`;
       chip.appendChild(tp);
     }
     if (seg.loop) {

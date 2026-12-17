@@ -4,7 +4,8 @@ import {
   createSong, createHistory, addTrack, updateTrack, removeTrack, moveTrack,
   insertSegment, duplicateSegment, removeSegment, moveSegment,
   setSegmentRepeat, setSegmentLoop, renameSegment, setSegmentMeasures,
-  setCell, runLengthAt, scalePitches, MAX_TRACKS, setSegSound, setSegHidden, removeTrackFromSegment, effSound, deserializeSong,
+  setCell, runLengthAt, rampLevelAt, stepSeconds, scalePitches, MAX_TRACKS,
+  deserializeSong,
 } from './model.js';
 import {
   saveAutosave, loadAutosave, saveSlot, loadSlot, deleteSlot,
@@ -12,7 +13,7 @@ import {
 import { DEMOS, surpriseSegment } from './presets.js';
 import { createEngine } from './audio.js';
 import { createTransport, channelFor } from './scheduler.js';
-import { createGrid } from './grid.js';
+import { createGrid, rowPitchOrigin } from './grid.js';
 import { createPopover } from './editor.js';
 import { createPalette } from './palette.js';
 import { createRail } from './rail.js';
@@ -85,6 +86,9 @@ let history = createHistory(createSong());
 let activeSegId = history.song.activeSegmentId;
 let selection = null; // {trackId, index|null} | null — last tapped cell/row
 let zoom = 1; // 0 small · 1 medium · 2 big
+// Play scope (round 7): 'section' plays the ACTIVE segment (default),
+// 'song' walks every segment. The toolbar caret switches it.
+let playScope = 'section';
 
 // Transport song source; demo previews swap it, the editor is the default.
 const editorSong = () => history.song;
@@ -118,9 +122,13 @@ function renderAll() {
   if (!song.segments.some((s) => s.id === activeSegId)) {
     activeSegId = song.segments.length ? song.segments[0].id : null;
   }
+  const seg = song.segments.find((s) => s.id === activeSegId);
   grid.render(viewNow());
   rail.render({ song, activeSegmentId: activeSegId });
-  shell.toolbar.setTempo(song.tempo);
+  // toolbar tempo/repeat/measures all mirror the ACTIVE segment (v2 has no
+  // song-level tempo)
+  shell.toolbar.setTempo(seg ? seg.tempo : 120);
+  if (seg) shell.toolbar.setSegment({ repeat: seg.repeat, loop: seg.loop, measures: seg.measures });
   shell.toolbar.setKeyScale({ key: song.key, scale: song.scale });
   shell.toolbar.setUndoRedo({ canUndo: history.canUndo, canRedo: history.canRedo });
   grid.setZoom(zoom);
@@ -143,8 +151,14 @@ function playheadTick() {
     return;
   }
   const pos = transport.position();
+  // Focus follows the sounding section, so whole-song play walks the view too.
+  if (pos && pos.segmentId !== activeSegId) {
+    activeSegId = pos.segmentId;
+    lastIdx = -1;
+    renderAll();
+  }
   grid.render({ song: history.song, activeSegmentId: activeSegId, selection, playhead: pos });
-  if (pos && pos.segmentId === activeSegId && pos.index !== lastIdx) {
+  if (pos && pos.index !== lastIdx) {
     lastIdx = pos.index;
     grid.scrollToIndex(pos.index, { follow: true });
   }
@@ -164,16 +178,17 @@ function stopPlayhead() {
 function audition(track, pitch, velocity, durSec) {
   if (!ready || !track) return;
   const song = songProvider();
-  const idx = song.tracks.indexOf(track);
-  if (idx === -1) return;
-  const step = 60 / (song.tempo || 120) / 2;
   const seg = song.segments.find((x) => x.id === activeSegId);
-  const eff = seg ? effSound(seg, track) : track.sound;
-  const melodic = eff.kind !== 'drum';
+  if (!seg) return;
+  const idx = seg.tracks.indexOf(track);
+  if (idx === -1) return;
+  const step = stepSeconds(seg);
+  const sound = track.sound;
+  const melodic = sound.kind !== 'drum';
   engine.scheduleNote({
-    channel: channelFor(idx, { sound: eff }),
-    program: melodic ? eff.program : undefined,
-    bank: melodic ? eff.bank : undefined,
+    channel: channelFor(idx, { sound }),
+    program: melodic ? sound.program : undefined,
+    bank: melodic ? sound.bank : undefined,
     pitch,
     velocity,
     startSec: engine.now(),
@@ -185,15 +200,18 @@ function audition(track, pitch, velocity, durSec) {
 // sits inside a run of consecutive same-pitch cells, else undefined
 // (audition() falls back to its default single-step duration).
 function runDurSec(trackId, segId, index) {
-  const t = trackById(trackId);
-  const run = runLengthAt(t?.clips[segId] || [], index);
+  const t = trackById(trackId, segId);
+  const run = runLengthAt(t?.clip || [], index);
   if (run <= 1) return undefined;
   const song = songProvider();
-  return (60 / (song.tempo || 120) / 2) * run;
+  const seg = song.segments.find((x) => x.id === segId);
+  return stepSeconds(seg) * run;
 }
 
-function trackById(id) {
-  return history.song.tracks.find((t) => t.id === id) || null;
+function trackById(id, segId = activeSegId) {
+  const song = songProvider();
+  const seg = song.segments.find((s) => s.id === segId);
+  return seg?.tracks.find((t) => t.id === id) || null;
 }
 
 // ---------- grid intents ----------
@@ -204,32 +222,30 @@ function handleGridIntent(it) {
   switch (it.type) {
     case 'cell-tap': {
       if (!track) return;
-      const clip = track.clips[it.segId] || [];
+      const clip = track.clip || [];
       if (clip[it.index]) return; // lit-cell taps arrive as cell-remove
-      const p = it.pitch ?? track.pitchCursor;
-      edit((s) => {
-        setCell(s, it.trackId, it.segId, it.index, { pitch: p, velocity: 100 });
-        const t = s.tracks.find((x) => x.id === it.trackId);
-        if (t && it.pitch !== undefined) t.pitchCursor = p;
-      });
+      // ramp window cells are consumed — no notes may be painted onto them
+      if (rampLevelAt(clip, it.index) != null) return;
+      const p = it.pitch ?? nearestRowPitch(track);
+      edit((s) => setCell(s, it.segId, it.trackId, it.index, { pitch: p, velocity: 100 }));
       selection = { trackId: it.trackId, index: it.index };
       grid.render(viewNow());
       audition(track, p, 100, runDurSec(it.trackId, it.segId, it.index));
       break;
     }
     case 'cell-remove': {
-      edit((s) => setCell(s, it.trackId, it.segId, it.index, null));
+      // erase is allowed everywhere — consumed ramp cells included
+      edit((s) => setCell(s, it.segId, it.trackId, it.index, null));
       if (selection && selection.trackId === it.trackId && selection.index === it.index) selection = null;
       break;
     }
     case 'cell-pitch': {
       if (!track) return;
-      const velocity = track.clips[it.segId]?.[it.index]?.velocity ?? 100;
-      edit((s) => {
-        setCell(s, it.trackId, it.segId, it.index, { pitch: it.toPitch, velocity });
-        const t = s.tracks.find((x) => x.id === it.trackId);
-        if (t) t.pitchCursor = it.toPitch;
-      });
+      const clip = track.clip || [];
+      // re-pitch is blocked on ramp-consumed cells
+      if (rampLevelAt(clip, it.index) != null) break;
+      const velocity = clip[it.index]?.velocity ?? 100;
+      edit((s) => setCell(s, it.segId, it.trackId, it.index, { pitch: it.toPitch, velocity }));
       selection = { trackId: it.trackId, index: it.index };
       grid.render(viewNow());
       audition(track, it.toPitch, velocity, runDurSec(it.trackId, it.segId, it.index));
@@ -240,44 +256,22 @@ function handleGridIntent(it) {
       audition(track, it.pitch, 100, 0.12); // short blip while dragging
       break;
     }
-    case 'paint-pitch': {
-      if (!track) return;
-      // vertical drag during an add-stroke: re-pitch already-added cells,
-      // preserving each cell's velocity and ramp
-      edit((s) => {
-        const t = s.tracks.find((x) => x.id === it.trackId);
-        (it.indices || []).forEach((i) => {
-          const c = t?.clips[it.segId]?.[i];
-          if (c) setCell(s, it.trackId, it.segId, i, { pitch: it.toPitch, velocity: c.velocity, ramp: c.ramp, extend: c.extend });
-        });
-        if (t) t.pitchCursor = it.toPitch;
-      });
-      grid.render(viewNow());
-      break;
-    }
     case 'cell-open': {
       if (!track) return;
       popTarget = { trackId: it.trackId, segId: it.segId, index: it.index };
       selection = { trackId: it.trackId, index: it.index };
-      const cell = track.clips[it.segId]?.[it.index];
-      const seg = history.song.segments.find((x) => x.id === activeSegId);
-      const eff = seg ? effSound(seg, track) : track.sound;
-      const drum = eff.kind === 'drum';
+      const cell = track.clip?.[it.index];
+      const drum = track.sound.kind === 'drum';
       popover.open({
         x: it.x ?? window.innerWidth / 2,
         y: it.y ?? window.innerHeight / 2,
         kind: drum ? 'drum' : 'melodic',
         pitches: drum ? [] : scalePitches(history.song),
-        pitch: cell ? cell.pitch : track.pitchCursor,
+        pitch: cell ? cell.pitch : nearestRowPitch(track, it.index),
         velocity: cell ? cell.velocity : 100,
         ramp: cell?.ramp ?? 0,
         extend: cell?.extend ?? 0,
       });
-      grid.render(viewNow());
-      break;
-    }
-    case 'track-unhide': {
-      edit((s) => setSegHidden(s, it.segId, it.trackId, false));
       grid.render(viewNow());
       break;
     }
@@ -287,112 +281,98 @@ function handleGridIntent(it) {
     case 'track-header': {
       if (!track) return;
       selection = { trackId: it.trackId, index: null };
-      const tIdx = history.song.tracks.findIndex((t) => t.id === it.trackId);
+      const seg = history.song.segments.find((x) => x.id === activeSegId);
+      const tIdx = seg ? seg.tracks.findIndex((t) => t.id === it.trackId) : -1;
       palette.open({
         mode: 'sound',
-        current: (() => {
-          const sg = history.song.segments.find((x) => x.id === activeSegId);
-          const eff = sg ? effSound(sg, track) : track.sound;
-          return eff.kind === 'drum'
-            ? { kind: 'drum', gmKey: eff.gmKey }
-            : { kind: 'melodic', program: eff.program, bank: eff.bank };
-        })(),
-        onPick: ({ sound, name, allSections }) => {
-          const seg = history.song.segments.find((x) => x.id === activeSegId);
-          const old = seg ? effSound(seg, track) : track.sound;
+        current: track.sound.kind === 'drum'
+          ? { kind: 'drum', gmKey: track.sound.gmKey }
+          : { kind: 'melodic', program: track.sound.program, bank: track.sound.bank },
+        onPick: ({ sound, name }) => {
+          const old = track.sound;
           edit((s) => {
-            if (allSections) {
-              updateTrack(s, it.trackId, name ? { sound, name } : { sound });
-              s.segments.forEach((sg) => {
-                setSegSound(s, sg.id, it.trackId, null);
-                setSegHidden(s, sg.id, it.trackId, false); // "all sections" means visible everywhere
-              });
-            } else {
-              setSegSound(s, activeSegId, it.trackId, sound);
-              setSegHidden(s, activeSegId, it.trackId, false); // giving a section a sound re-shows it
-            }
+            const sg = s.segments.find((x) => x.id === activeSegId);
+            updateTrack(s, activeSegId, it.trackId, name ? { sound, name } : { sound });
             // A drum track IS its piece: cells carry gmKey as pitch, so
             // switching pieces without remapping leaves every note silent-
-            // identical. Remap the cells the change touches.
+            // identical. Remap this section's cells.
             if (sound.kind === 'drum' && old.kind === 'drum' && sound.gmKey !== old.gmKey) {
-              (allSections ? s.segments : s.segments.filter((x) => x.id === activeSegId))
-                .forEach((sg) => {
-                  const clip = s.tracks.find((x) => x.id === it.trackId)?.clips[sg.id] || [];
-                  clip.forEach((c, i) => {
-                    if (c) setCell(s, it.trackId, sg.id, i, { pitch: sound.gmKey, velocity: c.velocity });
-                  });
-                });
+              const trk = sg?.tracks.find((x) => x.id === it.trackId);
+              (trk?.clip || []).forEach((c, i) => {
+                if (c) setCell(s, activeSegId, it.trackId, i, { pitch: sound.gmKey, velocity: c.velocity });
+              });
             }
           });
           // immediate audible confirmation of the new instrument
           const t = trackById(it.trackId);
-          const seg2 = history.song.segments.find((x) => x.id === activeSegId);
-          const eff = seg2 ? effSound(seg2, t) : t.sound;
-          if (t) audition(t, eff.kind === 'drum' ? eff.gmKey : t.pitchCursor, 100);
+          if (t) audition(t, t.sound.kind === 'drum' ? t.sound.gmKey : nearestRowPitch(t), 100);
         },
         // editing an EXISTING track: reorder + delete (absent in add-track flow)
         canUp: tIdx > 0,
-        canDown: tIdx < history.song.tracks.length - 1,
-        onMove: (dir) => {
-          const s = history.song;
-          const i = s.tracks.findIndex((t) => t.id === it.trackId);
-          const j = i + dir;
-          // re-read the index each click: the disabled flags above go stale after a move
-          if (i === -1 || j < 0 || j >= s.tracks.length) return;
-          edit((x) => moveTrack(x, it.trackId, j));
-        },
+        canDown: tIdx >= 0 && tIdx < (seg?.tracks.length ?? 0) - 1,
+        onMove: (dir) => edit((s) => moveTrack(s, activeSegId, it.trackId, dir)),
         onDelete: () => {
           if (selection && selection.trackId === it.trackId) selection = null;
           if (popTarget && popTarget.trackId === it.trackId) { popTarget = null; popover.close(); }
-          edit((s) => removeTrack(s, it.trackId));
-        },
-        onClearSection: () => {
-          if (selection && selection.trackId === it.trackId) selection = null;
-          if (popTarget && popTarget.trackId === it.trackId) { popTarget = null; popover.close(); }
-          edit((s) => removeTrackFromSegment(s, activeSegId, it.trackId));
+          edit((s) => removeTrack(s, activeSegId, it.trackId));
         },
       });
       grid.render(viewNow());
       break;
     }
     case 'track-mute':
-      edit((s) => {
-        const t = s.tracks.find((x) => x.id === it.trackId);
-        if (t) t.mute = !t.mute;
-      });
+      if (track) edit((s) => updateTrack(s, activeSegId, it.trackId, { mute: !track.mute }));
       break;
     case 'track-solo':
-      edit((s) => {
-        const t = s.tracks.find((x) => x.id === it.trackId);
-        if (t) t.solo = !t.solo;
-      });
+      if (track) edit((s) => updateTrack(s, activeSegId, it.trackId, { solo: !track.solo }));
       break;
     default:
       break;
   }
 }
 
+
+// Stroke/tap pitch origin for a track: the nearest lit cell's pitch in the
+// row (the v2 replacement for the deleted model pitchCursor), scale-snapped.
+function nearestRowPitch(track, index) {
+  const clip = track?.clip || [];
+  const p = rowPitchOrigin(clip, index ?? 0, 60);
+  const sp2 = scalePitches(history.song);
+  if (!sp2.length) return p;
+  let best = sp2[0];
+  for (const q of sp2) {
+    if (Math.abs(q - p) < Math.abs(best - p)) best = q;
+  }
+  return best;
+}
 // ---------- popover apply/trash ----------
 popover.onApply(({ pitch, velocity, ramp, extend, close }) => {
   if (!popTarget) return;
   const { trackId, segId, index } = popTarget;
-  const track = trackById(trackId);
-  const p = pitch ?? (track ? track.pitchCursor : 60);
+  const track = trackById(trackId, segId);
+  const clip = track?.clip || [];
+  // ramp-consumed cells keep their pitch (re-pitch blocked); velocity/ramp/
+  // extend still apply
+  const consumed = rampLevelAt(clip, index) != null;
+  const p = pitch != null && !consumed ? pitch : (clip[index]?.pitch ?? nearestRowPitch(track, index));
   const v = velocity ?? 100;
-  edit((s) => {
-    setCell(s, trackId, segId, index, { pitch: p, velocity: v, ramp, extend });
-    const t = s.tracks.find((x) => x.id === trackId);
-    if (t && t.sound.kind !== 'drum') t.pitchCursor = p;
-  });
+  edit((s) => setCell(s, segId, trackId, index, { pitch: p, velocity: v, ramp, extend }));
   selection = { trackId, index };
   audition(track, p, v);
   if (close !== false) popover.close();
 });
 
+// popover pitch-key single click: AUDITION only — no model write
+popover.onPreview((p) => {
+  if (!popTarget) return;
+  const track = trackById(popTarget.trackId, popTarget.segId);
+  if (track) audition(track, p, 100, 0.25);
+});
+
 popover.onTrash(() => {
   if (!popTarget) return;
   const { trackId, segId, index } = popTarget;
-  edit((s) => setCell(s, trackId, segId, index, null));
+  edit((s) => setCell(s, segId, trackId, index, null));
   if (selection && selection.trackId === trackId && selection.index === index) selection = null;
   popover.close();
 });
@@ -414,15 +394,6 @@ function handleRailIntent(it) {
         if (seg) activeSegId = seg.id;
       });
       break;
-    case 'setRepeat':
-      edit((s) => setSegmentRepeat(s, it.id, it.n));
-      break;
-    case 'toggleLoop':
-      edit((s) => {
-        const seg = s.segments.find((x) => x.id === it.id);
-        setSegmentLoop(s, it.id, !(seg && seg.loop));
-      });
-      break;
     case 'insert':
       edit((s) => {
         const seg = insertSegment(s, it.afterId ?? null);
@@ -438,15 +409,8 @@ function handleRailIntent(it) {
     case 'setMeasures':
       edit((s) => setSegmentMeasures(s, it.id, it.measures));
       break;
-    case 'play-section':
-      playFrom(it.segId, 0);
-      break;
-    case 'section-tempo':
-      edit((s) => {
-        const seg = s.segments.find((x) => x.id === it.segId);
-        if (seg) seg.tempo = it.tempo > 0 ? it.tempo : 0; // 0 = inherit song tempo
-      });
-      break;
+    // (round 7: the rail's 'play-section' and 'section-tempo' items are gone
+    // — play scope lives in the toolbar caret, tempo in the toolbar input)
     default:
       break;
   }
@@ -462,13 +426,16 @@ async function togglePlay() {
   }
   if (!(await ensureAudioReady())) return;
   engine.ensureContext();
-  transport.play();
+  // default: the ACTIVE section; the caret can switch to the whole song
+  transport.play(playScope === 'song' ? { scope: 'song' } : { scope: 'segment', segId: activeSegId });
   shell.toolbar.setPlaying(true);
   startPlayhead();
 }
 
-// Play from a given section/step (grid measure header, rail menu). Mirrors
-// togglePlay: boot audio first, restart the transport, drive playhead + toolbar.
+// Play from a given section/step (grid measure header). Mirrors togglePlay:
+// boot audio first, restart the transport, drive playhead + toolbar. The
+// scope follows the caret: 'segment' stays inside segId, 'song' walks every
+// segment from there.
 async function playFrom(segId, step) {
   if (!(await ensureAudioReady())) return;
   if (transport.isPlaying) {
@@ -476,7 +443,11 @@ async function playFrom(segId, step) {
     stopPlayhead();
   }
   engine.ensureContext();
-  transport.play({ segId, step: step || 0 });
+  transport.play({
+    scope: playScope === 'song' ? 'song' : 'segment',
+    segId,
+    step: step || 0,
+  });
   shell.toolbar.setPlaying(true);
   startPlayhead();
 }
@@ -543,7 +514,10 @@ function loadSong(song) {
 // ---------- toolbar ----------
 const tb = shell.toolbar;
 tb.onTogglePlay(() => togglePlay());
-tb.onTempo((n) => edit((s) => { s.tempo = n; }));
+tb.onTempo((n) => edit((s) => {
+  const seg = s.segments.find((x) => x.id === activeSegId);
+  if (seg) seg.tempo = n; // v2: tempo is per-section; the toolbar edits it
+}));
 tb.onKeyScale(() => {
   palette.open({
     mode: 'key',
@@ -572,22 +546,37 @@ tb.onRedo(() => {
   }
 });
 tb.onAddTrack(() => {
-  if (history.song.tracks.length >= MAX_TRACKS) {
+  const seg = history.song.segments.find((s) => s.id === activeSegId);
+  if ((seg?.tracks.length ?? 0) >= MAX_TRACKS) {
     shell.toast(`Track limit reached (${MAX_TRACKS})`, 'warn');
     return;
   }
   palette.open({
     mode: 'track',
     onPick: ({ sound, name }) => {
-      try {
-        edit((s) => {
-          const t = addTrack(s, sound);
-          if (name) updateTrack(s, t.id, { name });
-        });
-      } catch {
-        shell.toast(`Track limit reached (${MAX_TRACKS})`, 'warn');
-      }
+      edit((s) => {
+        const t = addTrack(s, activeSegId, sound);
+        if (t && name) updateTrack(s, activeSegId, t.id, { name });
+      });
     },
+  });
+});
+tb.onPlayScope((scope) => { playScope = scope; });
+tb.onRepeat(() => {
+  const seg = history.song.segments.find((s) => s.id === activeSegId);
+  if (!seg) return;
+  shell.openRepeatModal({ repeat: seg.repeat, loop: seg.loop }, ({ repeat, loop }) => {
+    edit((s) => {
+      setSegmentRepeat(s, seg.id, repeat);
+      setSegmentLoop(s, seg.id, loop);
+    });
+  });
+});
+tb.onMeasures(() => {
+  const seg = history.song.segments.find((s) => s.id === activeSegId);
+  if (!seg) return;
+  shell.openMeasuresModal(seg.measures, (measures) => {
+    edit((s) => setSegmentMeasures(s, seg.id, measures));
   });
 });
 tb.onExport(() => {
@@ -714,7 +703,8 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Delete' || e.key === 'Backspace') {
     if (selection && selection.index != null) {
       e.preventDefault();
-      edit((s) => setCell(s, selection.trackId, activeSegId, selection.index, null));
+      // erase is allowed on consumed ramp cells (round 7)
+      edit((s) => setCell(s, activeSegId, selection.trackId, selection.index, null));
     }
     return;
   }
@@ -724,33 +714,25 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
-/** Next/prev row index that is not hidden in the active segment. */
-function stepRow(song, seg, row, dir) {
-  const hidden = (i) => seg.hiddenTracks?.includes(song.tracks[i]?.id);
-  let i = row + dir;
-  while (i >= 0 && i < song.tracks.length && hidden(i)) i += dir;
-  if (i < 0 || i >= song.tracks.length) return dir < 0 ? 0 : song.tracks.length - 1;
-  return i;
-}
 function moveCursor(key) {
   const song = history.song;
   const seg = song.segments.find((s) => s.id === activeSegId);
   if (!seg) return;
   const steps = seg.measures * 8;
   let { trackId, index } = selection;
-  let row = song.tracks.findIndex((t) => t.id === trackId);
+  let row = seg.tracks.findIndex((t) => t.id === trackId);
   if (row === -1) {
     row = 0;
-    trackId = song.tracks[0]?.id;
+    trackId = seg.tracks[0]?.id;
     index = 0;
   }
   if (!trackId) return;
   if (index == null) index = 0;
   if (key === 'ArrowLeft') index = Math.max(0, index - 1);
   else if (key === 'ArrowRight') index = Math.min(steps - 1, index + 1);
-  else if (key === 'ArrowUp') row = stepRow(song, seg, row, -1);
-  else if (key === 'ArrowDown') row = stepRow(song, seg, row, +1);
-  const track = song.tracks[row];
+  else if (key === 'ArrowUp') row = Math.max(0, row - 1);
+  else if (key === 'ArrowDown') row = Math.min(seg.tracks.length - 1, row + 1);
+  const track = seg.tracks[row];
   selection = { trackId: track.id, index };
   grid.render(viewNow());
   grid.scrollToIndex(index, { follow: false });
@@ -766,11 +748,12 @@ window.__sb = {
   get song() { return history.song; },
   get selection() { return selection; },
   get activeSegId() { return activeSegId; },
+  get playScope() { return playScope; },
   get zoom() { return zoom; },
   get isPlaying() { return transport.isPlaying; },
   get ready() { return ready; },
   transport, engine, grid, rail, shell, popover, palette,
-  renderAll, edit, loadSong, togglePlay,
+  renderAll, edit, loadSong, togglePlay, playFrom,
   addTrack, updateTrack, setCell,
   exportMidi, importMidi, DEMOS,
 };

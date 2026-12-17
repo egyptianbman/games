@@ -9,14 +9,13 @@
 //     dense runs of consecutive steps, the fastest the grid can express;
 //   - phrasing ties/breaks use cell.extend (2 = tie, held through the step;
 //     1 = break, its own note);
-//   - per-section tempo overrides are segment.tempo (0/absent = inherit);
-//     sections keep independent instruments: overrides scope a row's sound to
-//     one segment, and surprise writes overrides so it never leaks across.
+//   - model v2: every segment carries its own tempo and its own tracks —
+//     sections are fully independent, and surprise rewrites only the
+//     surprised segment's tracks, so it never leaks across sections.
 
 import {
-  createSong, addTrack, setCell, setSegmentRepeat, setSegmentLoop,
+  createSong, addTrack, setCell, updateTrack, setSegmentRepeat, setSegmentLoop,
   setSegmentMeasures, snapToScale, scalePitches, insertSegment, clearClip,
-  effSound, MAX_TRACKS,
 } from './model.js';
 
 export const STYLES = ['pop', 'funk', 'march', 'chill'];
@@ -45,13 +44,11 @@ const vel = (rng, base, spread = 10) =>
 const GM = (program) => ({ kind: 'gm', program });
 const drum = (gmKey) => ({ kind: 'drum', gmKey });
 
-function put(song, trackId, segId, notes) {
+function put(song, segId, trackId, notes) {
   for (const [i, pitch, velocity, extend] of notes) {
-    setCell(song, trackId, segId, i, extend ? { pitch, velocity, extend } : { pitch, velocity });
+    setCell(song, segId, trackId, i, extend ? { pitch, velocity, extend } : { pitch, velocity });
   }
 }
-
-const trk = (song, sound) => addTrack(song, sound).id;
 
 
 // ---------- broad GM instrument table (pools, NOT fixed palettes) ----------
@@ -218,10 +215,10 @@ function drumRows(rng, song, seg, kit, {
 }
 
 function writeDrums(song, seg, kit, rows) {
-  put(song, kit.kickId, seg.id, rows.kick);
-  put(song, kit.snareId, seg.id, rows.snare);
-  put(song, kit.hatId, seg.id, rows.hats);
-  if (kit.percId && rows.extra.length) put(song, kit.percId, seg.id, rows.extra);
+  put(song, seg.id, kit.kick.id, rows.kick);
+  put(song, seg.id, kit.snare.id, rows.snare);
+  put(song, seg.id, kit.hat.id, rows.hats);
+  if (kit.perc && rows.extra.length) put(song, seg.id, kit.perc.id, rows.extra);
 }
 
 // ---------- structure ----------
@@ -233,11 +230,14 @@ function buildStructure(song, rng, { tempoDrift = 8, sectionTempoChance = 0.7 } 
   const n = int(rng, 2, 3);
   const segs = [song.segments[0]];
   for (let i = 1; i < n; i += 1) segs.push(insertSegment(song));
+  const base = song.segments[0].tempo; // createSong placed the rolled tempo here
   segs.forEach((seg, i) => {
     seg.name = SECTION_NAMES[Math.min(i + (i === 0 ? 0 : 1), SECTION_NAMES.length - 1)];
-    if (i > 0 && chance(rng, sectionTempoChance)) {
-      // per-section tempo override (model: positive number; 0/absent = inherit)
-      seg.tempo = Math.max(40, Math.min(220, song.tempo + int(rng, -tempoDrift, tempoDrift)));
+    if (i > 0) {
+      // every section carries its own tempo; later ones may drift off the base
+      seg.tempo = chance(rng, sectionTempoChance)
+        ? Math.max(40, Math.min(220, base + int(rng, -tempoDrift, tempoDrift)))
+        : base;
     }
     if (i > 0 && chance(rng, 0.4)) setSegmentMeasures(song, seg.id, pick(rng, [2, 4, 8]));
     if (i > 0 && chance(rng, 0.35)) setSegmentRepeat(song, seg.id, int(rng, 1, 2));
@@ -294,46 +294,42 @@ function buildFamilySong(title, family) {
     scale: pick(rng, family.scales),
   });
 
-  // random instrument set for this build (gmKeys + programs drawn fresh)
-  const kickKey = pick(rng, KITS.kick);
-  const snareKey = pick(rng, KITS.snare);
-  const hatKey = pick(rng, KITS.hat);
-  const percKey = chance(rng, 0.5) ? pick(rng, KITS.perc) : null;
-  const kickId = trk(song, drum(kickKey));
-  const snareId = trk(song, drum(snareKey));
-  const hatId = trk(song, drum(hatKey));
-  const percId = percKey === null ? null : trk(song, drum(percKey));
-  const bassId = trk(song, GM(pick(rng, family.bass)));
-  const compId = trk(song, GM(pick(rng, family.comp)));
-  const padId = chance(rng, 0.6) ? trk(song, GM(pick(rng, family.pad))) : null;
-  const leadId = trk(song, GM(pick(rng, family.lead)));
-
-  const kit = { kickId, snareId, hatId, percId };
   const segs = buildStructure(song, rng, { tempoDrift: family.tempoDrift });
   const prog = randomProgression(rng);
 
   segs.forEach((seg, i) => {
+    // each section rolls its OWN tracks (v2): sections are independent
+    const kick = addTrack(song, seg.id, drum(pick(rng, KITS.kick)));
+    const snare = addTrack(song, seg.id, drum(pick(rng, KITS.snare)));
+    const hat = addTrack(song, seg.id, drum(pick(rng, KITS.hat)));
+    const perc = chance(rng, 0.5) ? addTrack(song, seg.id, drum(pick(rng, KITS.perc))) : null;
+    const bass = addTrack(song, seg.id, GM(pick(rng, family.bass)));
+    const comp = addTrack(song, seg.id, GM(pick(rng, family.comp)));
+    const pad = chance(rng, 0.6) ? addTrack(song, seg.id, GM(pick(rng, family.pad))) : null;
+    const lead = addTrack(song, seg.id, GM(pick(rng, family.lead)));
+
     const bars = seg.measures;
-    writeDrums(song, seg, kit, drumRows(rng, song, seg, {
-      kick: kickKey, snare: snareKey, hat: hatKey, perc: percKey,
+    writeDrums(song, seg, { kick, snare, hat, perc }, drumRows(rng, song, seg, {
+      kick: kick.sound.gmKey, snare: snare.sound.gmKey, hat: hat.sound.gmKey,
+      perc: perc ? perc.sound.gmKey : null,
     }, {
       kickKinds: family.kickKinds,
       snareEvery: family.snareEvery,
       hatDensity: family.hatDensity,
     }));
-    put(song, bassId, seg.id, bassLine(rng, song, prog, bars, {
+    put(song, seg.id, bass.id, bassLine(rng, song, prog, bars, {
       kinds: i === 0 ? ['straight'] : ['straight', 'syncopated'],
       base: 36 + int(rng, -12, 0),
     }));
-    put(song, compId, seg.id, compNotes(rng, song, prog, bars, {
+    put(song, seg.id, comp.id, compNotes(rng, song, prog, bars, {
       steps: i === 0 ? [0] : pick(rng, [[0, 4], [0, 2, 4, 6], [0, 3, 6]]),
     }));
-    if (padId && chance(rng, 0.7)) {
-      put(song, padId, seg.id, compNotes(rng, song, prog, bars, { steps: [0], spread: 2 }));
+    if (pad && chance(rng, 0.7)) {
+      put(song, seg.id, pad.id, compNotes(rng, song, prog, bars, { steps: [0], spread: 2 }));
     }
     // lead: contour motif, denser in later sections, varied register
     const density = family.density[0] + rng() * (family.density[1] - family.density[0]);
-    put(song, leadId, seg.id, melodyMotif(rng, song, {
+    put(song, seg.id, lead.id, melodyMotif(rng, song, {
       bars,
       density: Math.min(0.6, density + i * 0.08),
       rangeSteps: int(rng, 3, 7),
@@ -371,13 +367,10 @@ const STYLE_GRAMMAR = {
   chill: { kickKinds: ['straight', 'sparse'], snareEvery: 4, hatDensity: 0.35, melodyKinds: ['sparse', 'dotted'] },
 };
 
-function hasRow(song, kind, match) {
-  return song.tracks.find((t) =>
-    (kind === 'drum' ? t.sound.kind === 'drum' : t.sound.kind === 'gm') && match(t.sound));
-}
-
 /**
  * Rewrite one segment with a fresh random pattern.
+ * Re-rolls instruments on the segment's OWN tracks (model v2 keeps tracks
+ * inside segments), so other sections keep their kits untouched.
  * @param style optional; undefined = random pick from STYLES
  * @param seed optional; default = clock^random (consecutive calls differ)
  * @returns the style name that was used (string)
@@ -390,79 +383,66 @@ export function surpriseSegment(song, segId, style, seed = newSeed()) {
 
   const g = STYLE_GRAMMAR[used];
 
-  // Replace, not layer: wipe this segment's cells on every track first.
-  song.tracks.forEach((t) => clearClip(song, t.id, segId));
+  // Replace, not layer: wipe this segment's own cells first.
+  seg.tracks.forEach((t) => clearClip(song, seg.id, t.id));
 
-  const addIfMissing = (sound) => (song.tracks.length >= MAX_TRACKS ? null : addTrack(song, sound).id);
-
-  // --- rows per role; every call re-rolls the instrument so consecutive
-  // surprises never sound alike. The roll lands on THIS segment's override,
-  // never on the global track sound, so other sections keep their own kit.
-  const setSound = (id, sound) => {
-    if (!id) return;
-    seg.soundOverrides ??= {};
-    seg.soundOverrides[id] = sound;
+  // Every role re-rolls its instrument on THIS segment's tracks (adding when
+  // missing) — the whole surprise lives inside the segment.
+  const findDrum = (pool) => seg.tracks.find(
+    (t) => t.sound.kind === 'drum' && pool.includes(t.sound.gmKey));
+  const reroll = (track, sound) => {
+    if (track) updateTrack(song, seg.id, track.id, { sound });
+    return track ?? addTrack(song, seg.id, sound);
   };
-  const kickPiece = drum(pick(rng, KITS.kick));
-  const kickId = hasRow(song, 'drum', (s) => KITS.kick.includes(s.gmKey))?.id
-    || addIfMissing(kickPiece);
-  setSound(kickId, kickPiece);
-  const snarePiece = drum(pick(rng, KITS.snare));
-  const snareId = hasRow(song, 'drum', (s) => KITS.snare.includes(s.gmKey))?.id
-    || addIfMissing(snarePiece);
-  setSound(snareId, snarePiece);
-  const hatPiece = drum(pick(rng, KITS.hat));
-  const hatId = hasRow(song, 'drum', (s) => KITS.hat.includes(s.gmKey))?.id
-    || addIfMissing(hatPiece);
-  setSound(hatId, hatPiece);
-  const percPiece = drum(pick(rng, KITS.perc));
-  let percId = hasRow(song, 'drum', (s) => KITS.perc.includes(s.gmKey))?.id ?? null;
-  if (!percId && chance(rng, 0.45)) percId = addIfMissing(percPiece);
-  setSound(percId, percPiece);
 
-  // --- bass: one row, re-rolled from the broad table every call
-  const bassPiece = GM(pick(rng, POOLS.bass));
-  const bassId = hasRow(song, 'gm', (s) => s.program >= 32 && s.program <= 39)?.id
-    || addIfMissing(bassPiece);
-  setSound(bassId, bassPiece);
+  const kick = reroll(findDrum(KITS.kick), drum(pick(rng, KITS.kick)));
+  const snare = reroll(findDrum(KITS.snare), drum(pick(rng, KITS.snare)));
+  const hat = reroll(findDrum(KITS.hat), drum(pick(rng, KITS.hat)));
+  let perc = findDrum(KITS.perc);
+  if (perc) reroll(perc, drum(pick(rng, KITS.perc)));
+  else if (chance(rng, 0.45)) perc = reroll(null, drum(pick(rng, KITS.perc)));
 
-  // --- melody rows: up to two, re-rolled from lead+comp+pad pools
-  const melodic = song.tracks.filter((t) =>
-    t.sound.kind === 'gm' && !(t.sound.program >= 32 && t.sound.program <= 39));
-  const melodyIds = melodic.slice(0, 2).map((t) => t.id);
-  while (melodyIds.length < (chance(rng, 0.4) ? 2 : 1)) {
-    const id = addIfMissing(GM(pick(rng, POOLS.lead)));
-    if (!id) break;
-    melodyIds.push(id);
-  }
+  // bass: one row, re-rolled from the broad table every call
+  const bass = seg.tracks.find((t) =>
+    t.sound.kind === 'gm' && t.sound.program >= 32 && t.sound.program <= 39);
+  const bassTrack = reroll(bass, GM(pick(rng, POOLS.bass)));
+
+  // melody rows: up to two, re-rolled from lead+comp+pad pools
   const MEL = [...POOLS.lead, ...POOLS.comp, ...POOLS.pad];
-  melodyIds.forEach((id) => setSound(id, GM(pick(rng, MEL))));
+  const melodic = seg.tracks.filter((t) =>
+    t.sound.kind === 'gm' && !(t.sound.program >= 32 && t.sound.program <= 39));
+  const melody = melodic.slice(0, 2).map((t) => reroll(t, GM(pick(rng, MEL))));
+  while (melody.length < (chance(rng, 0.4) ? 2 : 1)) {
+    const t = addTrack(song, seg.id, GM(pick(rng, POOLS.lead)));
+    if (!t) break;
+    melody.push(t);
+  }
 
-  if (kickId && snareId && hatId) {
+  if (kick && snare && hat) {
     const rows = drumRows(rng, song, seg, {
-      kick: effSound(seg, song.tracks.find((t) => t.id === kickId)).gmKey,
-      snare: effSound(seg, song.tracks.find((t) => t.id === snareId)).gmKey,
-      hat: effSound(seg, song.tracks.find((t) => t.id === hatId)).gmKey,
-      perc: percId ? effSound(seg, song.tracks.find((t) => t.id === percId)).gmKey : null,
+      kick: kick.sound.gmKey,
+      snare: snare.sound.gmKey,
+      hat: hat.sound.gmKey,
+      perc: perc ? perc.sound.gmKey : null,
     }, {
       kickKinds: g.kickKinds, snareEvery: g.snareEvery, hatDensity: g.hatDensity,
     });
-    writeDrums(song, seg, { kickId, snareId, hatId, percId }, rows);
+    writeDrums(song, seg, { kick, snare, hat, perc }, rows);
   }
 
   const prog = randomProgression(rng);
   const bars = seg.measures;
 
-  if (bassId) {
-    put(song, bassId, seg.id, bassLine(rng, song, prog, bars, {
+  if (bassTrack) {
+    put(song, seg.id, bassTrack.id, bassLine(rng, song, prog, bars, {
       kinds: used === 'chill' ? ['straight', 'sparse'] : ['straight', 'syncopated'],
       base: 36 + int(rng, -12, 12),
     }));
   }
 
   // melody: random density 0.15-0.6, range, register, ties per call
-  melodyIds.forEach((id) => {
-    put(song, id, seg.id, melodyMotif(rng, song, {
+  melody.forEach((t) => {
+    put(song, seg.id, t.id, melodyMotif(rng, song, {
       bars,
       density: 0.15 + rng() * 0.45,
       rangeSteps: int(rng, 3, 8),

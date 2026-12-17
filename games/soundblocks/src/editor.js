@@ -22,6 +22,7 @@ export function createPopover({ container, root } = {}) {
   host.append(pop);
 
   let applyCb = null;
+  let previewCb = null; // audition a pitch key without writing the model
   let trashCb = null;
   let state = null; // { x, y, kind, pitches, pitch, velocity, ramp }
   let outsideHandler = null;
@@ -117,10 +118,17 @@ export function createPopover({ container, root } = {}) {
           // pitch is off-scale (key changed under an open cell) — the strip
           // always shows where the current note sits
           if (state.pitch != null && p === list[ci]) { b.classList.add('on'); centerKey = b; }
+          // single click = AUDITION only (sound preview, no model write);
+          // double click = commit the pitch. The first click of a double
+          // click previews too — harmless, and instant feedback either way.
           b.addEventListener('click', () => {
             state.pitch = p;
             pop.querySelectorAll('.sb-pop-key').forEach((x) => x.classList.remove('on'));
             b.classList.add('on');
+            if (previewCb) previewCb(p);
+          });
+          b.addEventListener('dblclick', () => {
+            state.pitch = p;
             if (applyCb) applyCb(payload());
           });
           keys.append(b);
@@ -259,6 +267,7 @@ export function createPopover({ container, root } = {}) {
   }
 
   function onApply(cb) { applyCb = cb; }
+  function onPreview(cb) { previewCb = cb; }
   function onTrash(cb) { trashCb = cb; }
 
   function destroy() {
@@ -266,5 +275,5 @@ export function createPopover({ container, root } = {}) {
     pop.remove();
   }
 
-  return { open, close, onApply, onTrash, destroy };
+  return { open, close, onApply, onPreview, onTrash, destroy };
 }

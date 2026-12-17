@@ -12,8 +12,9 @@ const jsonEq = (a, b, msg) => assert.equal(JSON.stringify(a), JSON.stringify(b),
 
 function fixture() {
   const song = createSong({ title: 'Saved Song', tempo: 90 });
-  const t = addTrack(song, { kind: 'gm', program: 0 });
-  setCell(song, t.id, song.segments[0].id, 0, { pitch: 60, velocity: 100 });
+  const seg = song.segments[0];
+  const t = addTrack(song, seg.id, { kind: 'gm', program: 0 });
+  setCell(song, seg.id, t.id, 0, { pitch: 60, velocity: 100 });
   return song;
 }
 
@@ -76,14 +77,14 @@ const savedLS = globalThis.localStorage;
   {
     const ordered = createSong({ title: 'Order' });
     const progs = [48, 32, 0];
-    const ids = progs.map((p) => addTrack(ordered, { kind: 'gm', program: p }).id);
+    const ids = progs.map((p) => addTrack(ordered, ordered.segments[0].id, { kind: 'gm', program: p }).id);
     saveAutosave(ordered);
     saveSlot(1, ordered);
     for (const back of [loadAutosave(), loadSlot(1)]) {
-      jsonEq(back.tracks.map((t) => t.id), ids);
-      jsonEq(back.tracks.map((t) => t.sound.program), progs);
+      jsonEq(back.segments[0].tracks.map((t) => t.id), ids);
+      jsonEq(back.segments[0].tracks.map((t) => t.sound.program), progs);
       const validated = deserializeSong(serializeSong(back));
-      jsonEq(validated.tracks.map((t) => t.id), ids, 'validation keeps order');
+      jsonEq(validated.segments[0].tracks.map((t) => t.id), ids, 'validation keeps order');
     }
   }
 

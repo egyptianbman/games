@@ -1,71 +1,79 @@
-// SoundBlocks test fixtures — plain song objects matching the model contract.
-// Pure data, no DOM, no imports from src/. Other slices inline their own
-// fixtures; they must NOT import this file.
+// SoundBlocks test fixtures — plain song objects matching the model v2
+// contract (tracks live INSIDE each segment). Pure data, no DOM, no imports
+// from src/ except gm-data constants. Other slices inline their own fixtures;
+// they must NOT import this file.
 
 import { GM_PROGRAMS, DRUM_PIECES, TRACK_COLORS } from '../src/gm-data.js';
 
 let n = 0;
 const fid = (p) => `fx-${p}-${(n += 1)}`;
 
+// seg overrides merge last, so `tempo`/`measures`/`repeat` pass through.
 export function makeSong(overrides = {}) {
   const seg = {
     id: fid('seg'),
     name: 'Section 1',
     color: TRACK_COLORS[0],
     measures: 4,
+    tempo: 120,
     repeat: 1,
     loop: false,
+    tracks: [],
   };
   return {
-    version: 1,
+    version: 2,
     title: 'Fixture',
-    tempo: 120,
     key: 0,
     scale: 'major',
-    tracks: [],
     segments: [seg],
     activeSegmentId: seg.id,
     ...overrides,
   };
 }
 
+// Appends a segment carrying COPIES of the song's current tracks (empty
+// clips) — v2 tracks are per-segment, a new section starts with its own rows.
 export function makeSegment(song, i = 1) {
   const seg = {
     id: fid('seg'),
     name: `Section ${i + 1}`,
     color: TRACK_COLORS[i % TRACK_COLORS.length],
     measures: 4,
+    tempo: 120,
     repeat: 1,
     loop: false,
+    tracks: song.segments[0].tracks.map((t) => ({
+      ...t,
+      id: fid('trk'),
+      sound: { ...t.sound },
+      clip: new Array(seg.measures * 8).fill(null),
+    })),
   };
   song.segments.push(seg);
-  for (const t of song.tracks) t.clips[seg.id] = new Array(seg.measures * 8).fill(null);
   return seg;
 }
 
-// sound: {kind:'gm', program} | {kind:'drum', gmKey}
-export function addTrack(song, sound, overrides = {}) {
-  const melodic = sound.kind !== 'drum';
+// sound: {kind:'gm', program} | {kind:'drum', gmKey}; adds to segment `seg`
+// (default: first segment). Cell pitch origin for melodic rows is 60.
+export function addTrack(song, sound, seg = song.segments[0], overrides = {}) {
   const track = {
     id: fid('trk'),
-    name: `Track ${song.tracks.length + 1}`,
-    color: TRACK_COLORS[song.tracks.length % TRACK_COLORS.length],
-    volume: 1,
+    name: `Track ${seg.tracks.length + 1}`,
+    color: TRACK_COLORS[seg.tracks.length % TRACK_COLORS.length],
     mute: false,
     solo: false,
-    pitchCursor: melodic ? 60 : sound.gmKey,
     sound: { ...sound },
-    clips: {},
+    clip: new Array(seg.measures * 8).fill(null),
     ...overrides,
   };
-  for (const seg of song.segments) track.clips[seg.id] = new Array(seg.measures * 8).fill(null);
-  song.tracks.push(track);
+  seg.tracks.push(track);
   return track;
 }
 
 // Set a cell: setCell(song, track, segId, index, pitch, velocity)
 export function setCell(song, track, segId, index, pitch = 60, velocity = 100) {
-  track.clips[segId][index] = pitch === null ? null : { pitch, velocity };
+  const t = song.segments.find((s) => s.id === segId).tracks.find((x) => x.id === track.id);
+  t.clip[index] = pitch === null ? null : { pitch, velocity };
 }
 
 export function drumSong() {

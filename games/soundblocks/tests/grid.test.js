@@ -4,7 +4,7 @@
 
 import { strict as assert } from 'node:assert';
 import {
-  noteName, scalePitches, nearestScalePitch, dragPitchFrom,
+  noteName, scalePitches, nearestScalePitch, dragPitchFrom, rowPitchOrigin,
   createGestureEngine, ZOOM_SIZES, STEPS_PER_MEASURE,
 } from '../src/grid.js';
 import { createPopover } from '../src/editor.js';
@@ -251,47 +251,50 @@ const move = (x, y) => ({ clientX: x, clientY: y });
   h.engine.pointerMove(move(64, 20)); // enters cell 2
   h.engine.pointerMove(move(32, 20)); // backtrack — no duplicates
   h.engine.pointerUp(up(32, 20));
-  assert.deepEqual(h.events.map((e) => [e.type, e.index, e.pitch]),
-    [['cell-tap', 0, 60], ['cell-tap', 1, 60], ['cell-tap', 2, 60]]);
+  assert.deepEqual(h.events.map((e) => [e.type, e.index]),
+    [['cell-tap', 0], ['cell-tap', 1], ['cell-tap', 2]]); // add taps carry no pitch field
 }
 
-// vertical travel during an add stroke steps the stroke pitch:
-// paint-pitch {indices, fromPitch, toPitch} + audition preview per step;
-// onPitchStep fires for live DOM label/shade updates. Once the pitch leaves
-// the origin the stroke LOCKS to its starting cell: later moves re-pitch the
-// origin only and add no new cells.
+// VERTICAL-first drag on an EMPTY melodic cell → pitch stroke: live preview
+// blips + onPitchStep label/shade per step; release places the note at the
+// FINAL stroke pitch (cell-tap carries it).
 {
   const hooks = [];
-  const h = harness({
-    paintAt: (x) => ({ index: Math.round(x / 32) }),
-    onPitchStep: (trackId, pitch, indices) => hooks.push([trackId, pitch, indices]),
-  });
+  const h = harness({ onPitchStep: (trackId, pitch, indices) => hooks.push([trackId, pitch, indices]) });
   h.engine.pointerDown(down(0, 0), { trackId: 't1', segId: 's1', index: 0, cell: null, melodic: true, pitch: 60 });
-  h.engine.pointerMove(move(32, 0)); // horizontal-only: adds cells 0,1 at 60
-  h.engine.pointerMove(move(32, -32)); // 32px up → stroke pitch steps to 62 → LOCK
-  h.engine.pointerMove(move(64, -64)); // locked: re-pitches origin only (64), no new cell
-  h.engine.pointerUp(up(64, -64));
-  const taps = h.events.filter((e) => e.type === 'cell-tap');
-  assert.deepEqual(taps.map((e) => [e.index, e.pitch]), [[0, 60], [1, 60]]);
-  const pp = h.events.filter((e) => e.type === 'paint-pitch');
-  assert.deepEqual(pp.map((e) => [e.fromPitch, e.toPitch, e.indices]),
-    [[60, 62, [0]], [62, 64, [0]]]);
-  assert.deepEqual(hooks, [['t1', 62, [0]], ['t1', 64, [0]]]);
+  h.engine.pointerMove(move(0, -32)); // vertical wins → stroke pitch 62
+  h.engine.pointerMove(move(0, -64)); // stroke pitch 64
+  h.engine.pointerUp(up(0, -64));
   assert.ok(h.events.some((e) => e.type === 'cell-pitch-preview'));
+  assert.deepEqual(hooks, [['t1', 62, [0]], ['t1', 64, [0]]]);
+  const tap = h.events.find((e) => e.type === 'cell-tap');
+  assert.deepEqual([tap.index, tap.pitch], [0, 64]);
+  assert.ok(!h.events.some((e) => e.type === 'cell-pitch')); // nothing lit to commit
 }
 
-// the lock is sticky: returning to the origin pitch does not re-widen the
-// stroke, and horizontal moves after the lock add nothing
+// VERTICAL-first drag on a LIT melodic cell → re-pitch: cell-pitch commits
+// per step (the user complaint: dragging notes on active blocks); no tap.
 {
-  const h = harness({ paintAt: (x) => ({ index: Math.round(x / 32) }) });
-  h.engine.pointerDown(down(0, 0), { trackId: 't1', segId: 's1', index: 0, cell: null, melodic: true, pitch: 60 });
-  h.engine.pointerMove(move(32, 0)); // paints 0,1 at 60
-  h.engine.pointerMove(move(32, -32)); // pitch leaves origin → lock
-  h.engine.pointerMove(move(64, -32)); // horizontal after lock: no new cells
-  h.engine.pointerMove(move(32, 0)); // back to origin pitch: still locked
-  h.engine.pointerMove(move(96, 0)); // still no new cells
-  h.engine.pointerUp(up(96, 0));
-  assert.deepEqual(h.events.filter((e) => e.type === 'cell-tap').map((e) => e.index), [0, 1]);
+  const h = harness();
+  const cell = { pitch: 60, velocity: 100 };
+  h.engine.pointerDown(down(0, 0), { trackId: 't1', segId: 's1', index: 2, cell, melodic: true, pitch: 60 });
+  h.engine.pointerMove(move(0, -32));
+  h.engine.pointerMove(move(0, -64));
+  h.engine.pointerUp(up(0, -64));
+  const pp = h.events.filter((e) => e.type === 'cell-pitch');
+  assert.deepEqual(pp.map((e) => [e.index, e.toPitch]), [[2, 62], [2, 64]]);
+  assert.ok(!h.events.some((e) => e.type === 'cell-tap' || e.type === 'cell-remove'));
+}
+
+// A ramp-consumed origin never re-pitches (no cell-pitch emitted)
+{
+  const h = harness();
+  const cell = { pitch: 60, velocity: 100 };
+  h.engine.pointerDown(down(0, 0), { trackId: 't1', segId: 's1', index: 2, cell, melodic: true, consumed: true, pitch: 60 });
+  h.engine.pointerMove(move(0, -32));
+  h.engine.pointerUp(up(0, -32));
+  assert.ok(!h.events.some((e) => e.type === 'cell-pitch'));
+  assert.ok(h.events.some((e) => e.type === 'cell-pitch-preview')); // preview still live
 }
 
 // add strokes never touch notes that were ALREADY lit (foreign): entered
@@ -337,8 +340,8 @@ const move = (x, y) => ({ clientX: x, clientY: y });
   assert.equal(h.events.length, 2);
 }
 
-// the engine passes the paint mode to paintAt: add strokes clamp to the row
-// (Y = pitch axis), erase stays strict (any exit cancels)
+// the engine passes the paint mode to paintAt: add strokes clamp to the row;
+// erase stays strict (any exit cancels). A VERTICAL drag never calls paintAt.
 {
   const modes = [];
   const h = harness({ paintAt: (x, y, t, mode) => { modes.push(mode); return { index: 1 }; } });
@@ -346,9 +349,20 @@ const move = (x, y) => ({ clientX: x, clientY: y });
   h.engine.pointerMove(move(32, 0));
   h.engine.pointerUp(up(32, 0));
   h.engine.pointerDown(down(0, 0), { trackId: 't1', segId: 's1', index: 0, cell: { pitch: 60, velocity: 100 }, melodic: true });
-  h.engine.pointerMove(move(0, -32)); // vertical travel — erase mode
-  h.engine.pointerUp(up(0, -32));
+  h.engine.pointerMove(move(32, 10)); // horizontal wins → erase paint
+  h.engine.pointerUp(up(32, 10));
   assert.deepEqual(modes, ['add', 'erase']);
+}
+
+// add strokes never paint onto ramp-CONSUMED cells (hit.consumed skips them)
+{
+  const h = harness({ paintAt: (x) => ({ index: Math.round(x / 32), consumed: Math.round(x / 32) >= 2 }) });
+  h.engine.pointerDown(down(0, 0), { trackId: 't1', segId: 's1', index: 0, cell: null, melodic: true, pitch: 60 });
+  h.engine.pointerMove(move(32, 0)); // cells 0,1 empty → tapped
+  h.engine.pointerMove(move(64, 0)); // cell 2 consumed → skipped
+  h.engine.pointerMove(move(96, 0)); // cell 3 consumed → skipped
+  h.engine.pointerUp(up(96, 0));
+  assert.deepEqual(h.events.map((e) => [e.type, e.index]), [['cell-tap', 0], ['cell-tap', 1]]);
 }
 
 // drum add-paint: no pitch field on taps, no paint-pitch for vertical travel
@@ -368,25 +382,37 @@ const move = (x, y) => ({ clientX: x, clientY: y });
   assert.deepEqual(h.events, [{ type: 'play-from', segId: 's1', step: 16, x: 5, y: 9 }]);
 }
 
-// ---------- fixtures sanity (model contract shape) ----------
+// ---------- rowPitchOrigin (v2 pitch-cursor replacement) ----------
+
+{
+  const clip = new Array(8).fill(null);
+  assert.equal(rowPitchOrigin(clip, 3, 60), 60, 'empty row → default');
+  clip[1] = { pitch: 64, velocity: 100 };
+  clip[5] = { pitch: 67, velocity: 100 };
+  assert.equal(rowPitchOrigin(clip, 3, 60), 64, 'nearest lit wins (left, d=2 vs d=2 → left)');
+  assert.equal(rowPitchOrigin(clip, 4, 60), 67, 'right side closer');
+  assert.equal(rowPitchOrigin(clip, 0, 60), 64);
+}
+
+// ---------- fixtures sanity (model v2 contract shape) ----------
 
 {
   const song = melodicSong();
+  assert.equal(song.version, 2);
   assert.equal(song.segments.length, 1);
   const seg = song.segments[0];
-  for (const t of song.tracks) {
-    assert.equal(t.clips[seg.id].length, seg.measures * STEPS_PER_MEASURE);
+  for (const t of seg.tracks) {
+    assert.equal(t.clip.length, seg.measures * STEPS_PER_MEASURE);
   }
-  const t0 = song.tracks[0];
+  const t0 = seg.tracks[0];
   setCell(song, t0, seg.id, 9, 64, 110);
-  assert.deepEqual(t0.clips[seg.id][9], { pitch: 64, velocity: 110 });
+  assert.deepEqual(t0.clip[9], { pitch: 64, velocity: 110 });
   setCell(song, t0, seg.id, 9, null);
-  assert.equal(t0.clips[seg.id][9], null);
+  assert.equal(t0.clip[9], null);
   const drum = drumSong();
-  assert.equal(drum.tracks[0].sound.kind, 'drum');
-  assert.equal(drum.tracks[0].pitchCursor, drum.tracks[0].sound.gmKey);
+  assert.equal(drum.segments[0].tracks[0].sound.kind, 'drum');
   const extra = addTrack(makeSong({}), { kind: 'gm', program: 0 });
-  assert.ok(Object.keys(extra.clips).length >= 1); // clips keyed by segId
+  assert.equal(extra.clip.length, 32, '4-measure fixture segment → 32 cells');
 }
 
 // ---------- popover (stub DOM): slider/ramp payloads + centered picker ----------
@@ -505,6 +531,18 @@ function stubEl(tag = 'div') {
     assert.equal(onOff.length, 1);
     assert.equal(onOff[0].textContent, noteName(12)); // nearest: C4 (tie → lower)
 
+
+    // pitch keys: single click AUDITIONS only (previewCb, no applyCb);
+    // double click commits (applyCb with the current payload)
+    const previewed = [];
+    pop.onPreview((p) => previewed.push(p));
+    const k = popEl.querySelectorAll('.sb-pop-key')[0];
+    k.fire('click');
+    assert.equal(previewed.length, 1);
+    const before = applied.length;
+    assert.equal(before, 3, 'a single click wrote nothing to the model');
+    k.fire('dblclick');
+    assert.equal(applied.length, before + 1, 'double click commits');
     // trash deletes and closes
     popEl.querySelector('.sb-pop-trash').fire('click');
     assert.equal(popEl.hidden, true);

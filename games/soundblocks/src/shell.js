@@ -167,6 +167,133 @@ export function createShell({ root = document.body } = {}) {
     togglePlayCb && togglePlayCb(!playing);
   });
 
+  // play-scope caret: 'section' (default — the ACTIVE segment) | 'song'.
+  // Two-item menu; picking one updates main's state and the check mark.
+  let playScope = 'section';
+  let scopeCb = null;
+  let scopeMenuEl = null;
+  const scopeBtn = btn('▾', 'Play scope — this section or whole song', 'sb-btn sb-play-scope', () => {
+    if (scopeMenuEl) return closeScopeMenu();
+    scopeMenuEl = document.createElement('div');
+    scopeMenuEl.className = 'sb-ctx-menu';
+    scopeMenuEl.setAttribute('role', 'menu');
+    for (const [scope, label] of [['section', 'This section'], ['song', 'Whole song']]) {
+      const it = document.createElement('button');
+      it.type = 'button';
+      it.className = 'sb-ctx-item';
+      it.textContent = `${playScope === scope ? '✓ ' : ''}${label}`;
+      it.addEventListener('click', () => {
+        playScope = scope;
+        scopeCb && scopeCb(scope);
+        closeScopeMenu();
+      });
+      scopeMenuEl.appendChild(it);
+    }
+    document.body.appendChild(scopeMenuEl);
+    const r = scopeBtn.getBoundingClientRect();
+    scopeMenuEl.style.left = `${Math.max(8, r.left)}px`;
+    scopeMenuEl.style.top = `${r.bottom + 6}px`;
+    document.addEventListener('pointerdown', onScopeOutside, true);
+    document.addEventListener('keydown', onScopeEsc);
+  });
+  function closeScopeMenu() {
+    if (!scopeMenuEl) return;
+    scopeMenuEl.remove();
+    scopeMenuEl = null;
+    document.removeEventListener('pointerdown', onScopeOutside, true);
+    document.removeEventListener('keydown', onScopeEsc);
+  }
+  function onScopeOutside(e) {
+    if (scopeMenuEl && !scopeMenuEl.contains(e.target)) closeScopeMenu();
+  }
+  function onScopeEsc(e) { if (e.key === 'Escape') closeScopeMenu(); }
+  function setPlayScope(s) { playScope = s === 'song' ? 'song' : 'section'; }
+
+  // Repeat + Measures: one button each, opening a small modal (round 7 —
+  // they replace the old 1x/2x/3x button row). Labels mirror the ACTIVE
+  // segment; main feeds them via setSegment and owns the model writes.
+  const repeatBtn = btn('↻×1', 'Repeat — how many times this section plays', 'sb-btn sb-seg-repeat', null);
+  const measuresBtn = btn('2 bars', 'Measures per section', 'sb-btn sb-seg-measures', null);
+  let repeatCb = null;
+  let measuresCb = null;
+  repeatBtn.addEventListener('click', () => repeatCb && repeatCb());
+  measuresBtn.addEventListener('click', () => measuresCb && measuresCb());
+
+  // tiny modal over the palette backdrop styling (no new CSS)
+  function smallModal(titleText) {
+    const overlay = document.createElement('div');
+    overlay.className = 'sb-pal';
+    overlay.setAttribute('role', 'dialog');
+    overlay.setAttribute('aria-modal', 'true');
+    const card2 = document.createElement('div');
+    card2.className = 'sb-pal-card';
+    const h2 = document.createElement('h2');
+    h2.textContent = titleText;
+    card2.append(h2);
+    overlay.append(card2);
+    document.body.append(overlay);
+    const onKey = (e) => { if (e.key === 'Escape') close(); };
+    const close = () => {
+      overlay.remove();
+      document.removeEventListener('keydown', onKey);
+    };
+    document.addEventListener('keydown', onKey);
+    overlay.addEventListener('pointerdown', (e) => { if (e.target === overlay) close(); });
+    return { card: card2, close };
+  }
+
+  // Repeat modal: number input 1..8 + 'Loop infinitely' checkbox. Looping
+  // disables the number input (the count is irrelevant when looped).
+  // Applies live on change; Done closes.
+  function openRepeatModal({ repeat, loop }, onSubmit) {
+    const { card: c2, close } = smallModal('Repeat');
+    const row = document.createElement('div');
+    row.style.cssText = 'display:flex;gap:10px;align-items:center;';
+    const num = document.createElement('input');
+    num.type = 'number';
+    num.min = '1';
+    num.max = '8';
+    num.value = String(repeat);
+    num.className = 'sb-pal-name';
+    num.setAttribute('aria-label', 'Repeat count (1 to 8)');
+    num.disabled = !!loop;
+    const loopBox = document.createElement('input');
+    loopBox.type = 'checkbox';
+    loopBox.checked = !!loop;
+    loopBox.setAttribute('aria-label', 'Loop infinitely');
+    const loopLab = document.createElement('label');
+    loopLab.className = 'sb-pal-scope';
+    loopLab.append(loopBox, document.createTextNode(' Loop infinitely'));
+    const apply = () => onSubmit({
+      repeat: Math.min(8, Math.max(1, Math.round(Number(num.value)) || 1)),
+      loop: loopBox.checked,
+    });
+    num.addEventListener('change', apply);
+    loopBox.addEventListener('change', () => { num.disabled = loopBox.checked; apply(); });
+    const done = btn('Done', 'Done', 'sb-btn primary', close);
+    row.append(num, loopLab);
+    c2.append(row, done);
+  }
+
+  // Measures modal: open-ended count (1-64) — applies live, Done closes.
+  function openMeasuresModal(measures, onSubmit) {
+    const { card: c2, close } = smallModal('Measures per section');
+    const row = document.createElement('div');
+    row.style.cssText = 'display:flex;gap:10px;align-items:center;';
+    const num = document.createElement('input');
+    num.type = 'number';
+    num.min = '1';
+    num.max = '64';
+    num.value = String(measures);
+    num.className = 'sb-pal-name';
+    num.setAttribute('aria-label', 'Measures per section (1 to 64)');
+    const apply = () => onSubmit(Math.min(64, Math.max(1, Math.round(Number(num.value)) || 1)));
+    num.addEventListener('change', apply);
+    const done = btn('Done', 'Done', 'sb-btn primary', close);
+    row.append(num);
+    c2.append(row, done);
+  }
+
   const tempoWrap = document.createElement('label');
   tempoWrap.className = 'sb-tempo';
   const tempoInput = document.createElement('input');
@@ -226,7 +353,8 @@ export function createShell({ root = document.body } = {}) {
   homeBtn.addEventListener('click', () => homeCb && homeCb());
 
   toolbar.append(
-    playBtn, tempoWrap, keyScaleBtn, surpriseBtn, undoBtn, redoBtn,
+    playBtn, scopeBtn, tempoWrap, keyScaleBtn, surpriseBtn,
+    repeatBtn, measuresBtn, undoBtn, redoBtn,
     addTrackBtn, exportBtn, importBtn2, zoomOutBtn, zoomInBtn, homeBtn,
   );
 
@@ -289,6 +417,7 @@ export function createShell({ root = document.body } = {}) {
     sparkles.stop();
     closeDemos();
     closeSlots();
+    closeScopeMenu();
     toastRoot.textContent = '';
   }
 
@@ -322,6 +451,14 @@ export function createShell({ root = document.body } = {}) {
         tempoOut.textContent = `${n} BPM`;
       },
       onTempo(f) { tempoCb = f; },
+      setPlayScope(s) { setPlayScope(s); },
+      onPlayScope(f) { scopeCb = f; },
+      setSegment({ repeat, loop, measures }) {
+        repeatBtn.textContent = loop ? '↻∞' : `↻×${repeat}`;
+        measuresBtn.textContent = `${measures} bars`;
+      },
+      onRepeat(f) { repeatCb = f; },
+      onMeasures(f) { measuresCb = f; },
       setKeyScale: setKeyScaleLabel,
       onKeyScale(f) { keyScaleCb = f; },
       onSurprise(f) { surpriseCb = f; },
@@ -343,6 +480,8 @@ export function createShell({ root = document.body } = {}) {
       onTogglePlay(f) { togglePlayCb = f; },
       onHome(f) { homeCb = f; },
     },
+    openRepeatModal,
+    openMeasuresModal,
     toast,
     loading,
     sparkles,

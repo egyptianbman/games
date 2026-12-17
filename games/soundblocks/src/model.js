@@ -4,6 +4,10 @@
 // History contract (binding for consumers): undo()/redo() SWAP the song object
 // reference — h.song may become a DIFFERENT object after any undo/redo/edit.
 // Callers must always read h.song fresh; never hold a stale song reference.
+//
+// Song shape (v2): tracks live INSIDE each segment. A section's instrument is
+// its track.sound — no per-section overrides anywhere. Track ids may repeat
+// across segments; they are scoped per segment.
 
 import {
   SCALES, KEY_NAMES, GM_PROGRAMS, DRUM_PIECES, TRACK_COLORS,
@@ -13,38 +17,36 @@ export { SCALES, KEY_NAMES, GM_PROGRAMS, DRUM_PIECES, TRACK_COLORS };
 
 export const STEPS_PER_MEASURE = 8; // 4/4 in eighths
 export const MAX_TRACKS = 24;
-const SONG_VERSION = 1;
+const SONG_VERSION = 2;
 
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
-function newId() {
+export function newId() {
   return typeof crypto !== 'undefined' && crypto.randomUUID
     ? crypto.randomUUID()
     : `id-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-export function defaultSegment(n = 0) {
+export function defaultSegment(n = 0, tempo = 120) {
   return {
     id: newId(),
     name: `Section ${n + 1}`,
     color: TRACK_COLORS[n % TRACK_COLORS.length],
-    measures: 4,
+    measures: 2,
+    tempo,
     repeat: 1,
     loop: false,
-    soundOverrides: {},
-    hiddenTracks: [],
+    tracks: [],
   };
 }
 
 export function createSong({ title = 'Untitled', tempo = 120, key = 0, scale = 'major' } = {}) {
-  const seg = defaultSegment(0);
+  const seg = defaultSegment(0, tempo);
   return {
     version: SONG_VERSION,
     title,
-    tempo,
     key: ((key % 12) + 12) % 12,
     scale: SCALES[scale] ? scale : 'major',
-    tracks: [],
     segments: [seg],
     activeSegmentId: seg.id,
   };
@@ -52,8 +54,11 @@ export function createSong({ title = 'Untitled', tempo = 120, key = 0, scale = '
 
 const emptyClip = (measures) => new Array(measures * STEPS_PER_MEASURE).fill(null);
 
-function uniqueName(song, base) {
-  const taken = new Set(song.tracks.map((t) => t.name));
+const segOf = (song, segId) => song.segments.find((s) => s.id === segId);
+const trackOf = (seg, trackId) => seg?.tracks.find((t) => t.id === trackId);
+
+function uniqueName(seg, base) {
+  const taken = new Set(seg.tracks.map((t) => t.name));
   if (!taken.has(base)) return base;
   let i = 2;
   while (taken.has(`${base} ${i}`)) i += 1;
@@ -69,60 +74,49 @@ function soundLabel(sound) {
   return p ? p.name : `GM ${clamp(Math.round(sound.program), 0, 127)}`;
 }
 
-function nearestScalePitch(song, target) {
-  return snapToScale(song, target);
-}
-
-export function addTrack(song, sound) {
-  if (song.tracks.length >= MAX_TRACKS) {
-    throw new Error(`MAX_TRACKS (${MAX_TRACKS}) reached`);
-  }
-  const melodic = sound.kind !== 'drum';
+export function addTrack(song, segId, sound) {
+  const seg = segOf(song, segId);
+  if (!seg || seg.tracks.length >= MAX_TRACKS) return null;
   const track = {
     id: newId(),
-    name: uniqueName(song, soundLabel(sound)),
-    color: TRACK_COLORS[song.tracks.length % TRACK_COLORS.length],
-    volume: 1,
+    name: uniqueName(seg, soundLabel(sound)),
+    color: TRACK_COLORS[seg.tracks.length % TRACK_COLORS.length],
     mute: false,
     solo: false,
-    pitchCursor: melodic ? nearestScalePitch(song, 60) : sound.gmKey,
     sound: { ...sound },
-    clips: {},
+    clip: emptyClip(seg.measures),
   };
-  for (const seg of song.segments) track.clips[seg.id] = emptyClip(seg.measures);
-  song.tracks.push(track);
+  seg.tracks.push(track);
   return track;
 }
 
-export function removeTrack(song, id) {
-  const i = song.tracks.findIndex((t) => t.id === id);
-  if (i === -1) return;
-  const [track] = song.tracks.splice(i, 1);
-  delete track.clips; // clips were per-segment; object goes away with the track
-  for (const seg of song.segments) {
-    if (seg.soundOverrides) delete seg.soundOverrides[id];
-    if (seg.hiddenTracks) seg.hiddenTracks = seg.hiddenTracks.filter((x) => x !== id);
-  }
+export function removeTrack(song, segId, trackId) {
+  const seg = segOf(song, segId);
+  if (!seg) return;
+  const i = seg.tracks.findIndex((t) => t.id === trackId);
+  if (i !== -1) seg.tracks.splice(i, 1); // the row + its clip die with it, here only
 }
 
-export function moveTrack(song, id, toIndex) {
-  const from = song.tracks.findIndex((t) => t.id === id);
-  if (from === -1) return;
-  const [track] = song.tracks.splice(from, 1);
-  song.tracks.splice(clamp(toIndex, 0, song.tracks.length), 0, track);
+/** Reorder within one segment: dir = -1 (up) / +1 (down); no-op at the edge. */
+export function moveTrack(song, segId, trackId, dir) {
+  const seg = segOf(song, segId);
+  if (!seg) return;
+  const from = seg.tracks.findIndex((t) => t.id === trackId);
+  const to = from + (dir < 0 ? -1 : 1);
+  if (from === -1 || to < 0 || to >= seg.tracks.length) return;
+  const [track] = seg.tracks.splice(from, 1);
+  seg.tracks.splice(to, 0, track);
 }
 
-export function updateTrack(song, id, patch) {
-  const track = song.tracks.find((t) => t.id === id);
+export function updateTrack(song, segId, trackId, patch) {
+  const track = trackOf(segOf(song, segId), trackId);
   if (!track) return;
   if ('name' in patch && typeof patch.name === 'string' && patch.name.trim()) {
     track.name = patch.name.trim();
   }
   if ('color' in patch && typeof patch.color === 'string') track.color = patch.color;
-  if ('volume' in patch) track.volume = clamp(Number(patch.volume) || 0, 0, 1);
   if ('mute' in patch) track.mute = !!patch.mute;
   if ('solo' in patch) track.solo = !!patch.solo;
-  if ('pitchCursor' in patch) track.pitchCursor = clamp(Math.round(patch.pitchCursor), 0, 127);
   if ('sound' in patch && patch.sound) track.sound = { ...patch.sound };
 }
 
@@ -131,7 +125,6 @@ export function insertSegment(song, afterId = null) {
   const idx = afterId ? song.segments.findIndex((s) => s.id === afterId) : -1;
   if (idx === -1) song.segments.push(seg);
   else song.segments.splice(idx + 1, 0, seg);
-  for (const track of song.tracks) track.clips[seg.id] = emptyClip(seg.measures);
   return seg;
 }
 
@@ -141,11 +134,6 @@ export function duplicateSegment(song, id) {
   const src = song.segments[idx];
   const copy = { ...defaultSegment(song.segments.length), ...structuredClone(src), id: newId() };
   song.segments.splice(idx + 1, 0, copy);
-  for (const track of song.tracks) {
-    track.clips[copy.id] = track.clips[src.id]
-      ? track.clips[src.id].slice()
-      : emptyClip(copy.measures);
-  }
   return copy;
 }
 
@@ -154,7 +142,6 @@ export function removeSegment(song, id) {
   const idx = song.segments.findIndex((s) => s.id === id);
   if (idx === -1) return false;
   song.segments.splice(idx, 1);
-  for (const track of song.tracks) delete track.clips[id];
   if (song.activeSegmentId === id) {
     song.activeSegmentId = song.segments[Math.min(idx, song.segments.length - 1)].id;
   }
@@ -169,70 +156,37 @@ export function moveSegment(song, fromId, toIndex) {
 }
 
 export function setSegmentRepeat(song, id, n) {
-  const seg = song.segments.find((s) => s.id === id);
+  const seg = segOf(song, id);
   if (seg) seg.repeat = clamp(Math.round(n) || 1, 1, 8);
 }
 
 export function setSegmentLoop(song, id, on) {
-  const seg = song.segments.find((s) => s.id === id);
+  const seg = segOf(song, id);
   if (seg) seg.loop = !!on;
 }
 
 export function renameSegment(song, id, name) {
-  const seg = song.segments.find((s) => s.id === id);
+  const seg = segOf(song, id);
   if (seg && typeof name === 'string' && name.trim()) seg.name = name.trim();
 }
 
 export function setSegmentMeasures(song, id, measures) {
-  const seg = song.segments.find((s) => s.id === id);
-  if (!seg || ![2, 4, 8].includes(measures)) return;
+  const seg = segOf(song, id);
+  if (!seg || !Number.isInteger(measures) || measures < 1 || measures > 64) return;
   seg.measures = measures;
-  const want = emptyClip(measures);
-  for (const track of song.tracks) {
-    const clip = track.clips[id] || [];
-    track.clips[id] = want.map((_, i) => (i < clip.length ? clip[i] : null));
+  for (const track of seg.tracks) {
+    const clip = track.clip || [];
+    track.clip = emptyClip(measures).map((_, i) => (i < clip.length ? clip[i] : null));
     // pad: extra nulls; truncate: extra cells dropped
   }
 }
 
-/** Per-section sound: this track's override for the segment, else track sound. */
-export function effSound(seg, track) {
-  return seg.soundOverrides?.[track.id] || track.sound;
+export function getClip(song, segId, trackId) {
+  return trackOf(segOf(song, segId), trackId)?.clip ?? [];
 }
 
-/** Set a per-section sound override for one track; null deletes the override. */
-export function setSegSound(song, segId, trackId, sound) {
-  const seg = song.segments.find((s) => s.id === segId);
-  if (!seg) return;
-  seg.soundOverrides ??= {};
-  if (sound == null) delete seg.soundOverrides[trackId];
-  else seg.soundOverrides[trackId] = sound;
-}
-
-/** Show/hide a track in one section only (per-section visibility). */
-export function setSegHidden(song, segId, trackId, on) {
-  const seg = song.segments.find((s) => s.id === segId);
-  if (!seg) return;
-  seg.hiddenTracks ??= [];
-  const i = seg.hiddenTracks.indexOf(trackId);
-  if (on && i === -1) seg.hiddenTracks.push(trackId);
-  else if (!on && i !== -1) seg.hiddenTracks.splice(i, 1);
-}
-
-/** Drop a track from one section: clear its cells there and hide it. */
-export function removeTrackFromSegment(song, segId, trackId) {
-  clearClip(song, trackId, segId);
-  setSegHidden(song, segId, trackId, true);
-}
-
-export function getClip(song, trackId, segId) {
-  const track = song.tracks.find((t) => t.id === trackId);
-  return track?.clips?.[segId] ?? [];
-}
-
-export function setCell(song, trackId, segId, index, cell) {
-  const track = song.tracks.find((t) => t.id === trackId);
-  const clip = track?.clips?.[segId];
+export function setCell(song, segId, trackId, index, cell) {
+  const clip = trackOf(segOf(song, segId), trackId)?.clip;
   if (!clip || !Number.isInteger(index) || index < 0 || index >= clip.length) return;
   clip[index] = cell == null ? null : (() => {
     const v = Number(cell.velocity);
@@ -260,8 +214,8 @@ export function runLengthAt(clip, index) {
   return n;
 }
 
-export function clearClip(song, trackId, segId) {
-  const clip = getClip(song, trackId, segId);
+export function clearClip(song, segId, trackId) {
+  const clip = getClip(song, segId, trackId);
   for (let i = 0; i < clip.length; i += 1) clip[i] = null;
 }
 
@@ -346,6 +300,32 @@ function isCells(v) {
       && (c.extend === undefined || c.extend === 1 || c.extend === 2)));
 }
 
+/** Cresc/decresc ramps shape the RAMP_WINDOW steps after their anchor cell. */
+export const RAMP_WINDOW = 4;
+
+/** Anchor index shaping cell i (i sits inside a ramp's window), else -1. */
+export function rampAnchorAt(clip, i) {
+  for (let j = i - 1; j >= Math.max(0, i - RAMP_WINDOW); j -= 1) {
+    const r = clip[j]?.ramp;
+    if (r === 1 || r === 2) return j;
+  }
+  return -1;
+}
+
+/** 0..1 shade level for cell i inside a ramp window (null when unconsumed). */
+export function rampLevelAt(clip, i) {
+  const a = rampAnchorAt(clip, i);
+  if (a === -1) return null;
+  const k = i - a;
+  return clamp(clip[a].ramp === 2 ? 1 - k / RAMP_WINDOW : k / RAMP_WINDOW, 0, 1);
+}
+
+/** Seconds per grid step at a segment's tempo (8ths of 4/4). */
+export function stepSeconds(seg) {
+  const bpm = Number(seg?.tempo) > 0 ? seg.tempo : 120;
+  return (60 / bpm) * (4 / STEPS_PER_MEASURE);
+}
+
 function isSound(sound) {
   if (!sound || typeof sound !== 'object' || Array.isArray(sound)) return false;
   if (sound.kind === 'drum') return Number.isInteger(sound.gmKey);
@@ -356,63 +336,70 @@ function isSound(sound) {
   return false;
 }
 
+/** v1 (global tracks + per-segment clip maps + sound overrides) → v2. */
+function migrateV1(s) {
+  const { tracks: _global, tempo: _gt, ...rest } = s; // v1's global list + global tempo die here
+  return {
+    ...rest,
+    version: SONG_VERSION,
+    segments: s.segments.map((old) => {
+      const { soundOverrides: _ov, hiddenTracks: _hid, ...seg } = old;
+      return {
+        ...seg,
+        tempo: old.tempo ?? s.tempo ?? 120,
+        tracks: (s.tracks || []).map((t) => {
+          const clip = t.clips?.[seg.id] ?? [];
+          return {
+            id: t.id,
+            name: t.name,
+            // a section's old override IS its instrument now; else the global sound
+            sound: { ...(old.soundOverrides?.[t.id] ?? t.sound) },
+            mute: !!t.mute,
+            solo: !!t.solo,
+            color: t.color,
+            clip: emptyClip(seg.measures).map((_, i) => (i < clip.length ? clip[i] : null)),
+          };
+        }),
+      };
+    }),
+  };
+}
+
 function validateSong(s) {
   if (!s || typeof s !== 'object') return false;
   if (s.version !== SONG_VERSION) return false;
-  if (typeof s.title !== 'string' || !Number.isFinite(s.tempo) || s.tempo <= 0) return false;
+  if (typeof s.title !== 'string') return false;
   if (!Number.isInteger(s.key) || s.key < 0 || s.key > 11) return false;
   if (!SCALES[s.scale]) return false;
-  if (!Array.isArray(s.tracks) || s.tracks.length > MAX_TRACKS) return false;
   if (!Array.isArray(s.segments) || s.segments.length < 1) return false;
   const segIds = new Set();
   for (const seg of s.segments) {
     if (typeof seg.id !== 'string' || typeof seg.name !== 'string') return false;
-    if (![2, 4, 8].includes(seg.measures)) return false;
+    if (!Number.isInteger(seg.measures) || seg.measures < 1 || seg.measures > 64) return false;
     if (!Number.isInteger(seg.repeat) || seg.repeat < 1 || seg.repeat > 8) return false;
     if (typeof seg.loop !== 'boolean') return false;
-    // optional per-section tempo override; undefined/0 → inherit song.tempo
-    if (seg.tempo !== undefined && (!Number.isFinite(seg.tempo) || seg.tempo < 0)) return false;
+    if (!Number.isFinite(seg.tempo) || seg.tempo <= 0) return false;
     if (typeof seg.color !== 'string') return false;
-    // optional per-section sound overrides / hidden tracks (absent on legacy saves)
-    if (seg.soundOverrides !== undefined) {
-      if (!seg.soundOverrides || typeof seg.soundOverrides !== 'object' || Array.isArray(seg.soundOverrides)) return false;
-      if (!Object.values(seg.soundOverrides).every(isSound)) return false;
+    if (!Array.isArray(seg.tracks) || seg.tracks.length > MAX_TRACKS) return false;
+    for (const t of seg.tracks) {
+      if (typeof t.id !== 'string' || typeof t.name !== 'string') return false;
+      if (t.color !== undefined && typeof t.color !== 'string') return false;
+      if (typeof t.mute !== 'boolean' || typeof t.solo !== 'boolean') return false;
+      if (!isSound(t.sound)) return false;
+      if (!isCells(t.clip)) return false;
     }
-    if (seg.hiddenTracks !== undefined &&
-        (!Array.isArray(seg.hiddenTracks) || !seg.hiddenTracks.every((h) => typeof h === 'string'))) return false;
     segIds.add(seg.id);
   }
-  if (!segIds.has(s.activeSegmentId)) return false;
-  for (const t of s.tracks) {
-    if (typeof t.id !== 'string' || typeof t.name !== 'string') return false;
-    if (typeof t.color !== 'string') return false;
-    if (!Number.isFinite(t.volume) || t.volume < 0 || t.volume > 1) return false;
-    if (typeof t.mute !== 'boolean' || typeof t.solo !== 'boolean') return false;
-    if (!Number.isInteger(t.pitchCursor) || t.pitchCursor < 0 || t.pitchCursor > 127) return false;
-    if (!isSound(t.sound)) return false;
-    if (!t.clips || typeof t.clips !== 'object') return false;
-    for (const [segId, clip] of Object.entries(t.clips)) {
-      if (!segIds.has(segId)) return false;
-      if (!isCells(clip)) return false;
-    }
-    // every segment must have a clip on every track
-    for (const segId of segIds) {
-      if (!Array.isArray(t.clips[segId])) return false;
-    }
-  }
-  return true;
+  return segIds.has(s.activeSegmentId);
 }
 
 export function deserializeSong(str) {
   try {
     const s = typeof str === 'string' ? JSON.parse(str) : str;
-    if (!validateSong(s)) return null;
-    // legacy saves lack the per-section fields; fill defaults so consumers can rely on them
-    for (const seg of s.segments) {
-      seg.soundOverrides ??= {};
-      seg.hiddenTracks ??= [];
-    }
-    return s;
+    if (!s || typeof s !== 'object') return null;
+    // v1 saves: global tracks + clip maps + overrides → per-section tracks
+    const song = s.version === 1 && Array.isArray(s.tracks) ? migrateV1(s) : s;
+    return validateSong(song) ? song : null;
   } catch {
     return null;
   }

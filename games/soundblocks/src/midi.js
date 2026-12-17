@@ -18,15 +18,14 @@ import {
   BasicMIDI, MIDIBuilder, MIDIMessageTypes, MIDI_DRUM_CHANNEL,
 } from '../vendor/spessasynth/core/index.js';
 import {
-  createSong, addTrack, setCell, insertSegment, updateTrack,
-  snapToScale as snapPitch, DRUM_PIECES, MAX_TRACKS,
+  createSong, addTrack, setCell, insertSegment, updateTrack, setSegmentMeasures,
+  snapToScale as snapPitch, DRUM_PIECES, MAX_TRACKS, STEPS_PER_MEASURE,
 } from './model.js';
 
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
 const TPQ = 480;               // export ticks per quarter note
 const EIGHTH = TPQ / 2;        // export ticks per grid step (8th)
-const SEG_STEPS = 32;          // grid: 4 measures × 8 steps (4/4)
 const MAX_MELODIC_EXPORT = 15; // export channels 0..14
 
 // Exact GM keys outside the 12 pieces that still land somewhere sensible;
@@ -199,36 +198,39 @@ export async function importMidi(arrayBuffer, { snapToScale = false } = {}) {
   while (song.segments.length < Math.max(1, chunkCount)) {
     insertSegment(song);
   }
+  // Chunks are 4 bars; v2 segments default to 2 — resize so clips span a chunk.
+  for (const s of song.segments) setSegmentMeasures(song, s.id, 4);
+  const segIds = song.segments.map((s) => s.id);
+  const firstSeg = segIds[0];
 
   // Track names (meta 3) ride in the file: melodic rows take their source
   // track's name (uniquified); drum rows keep the piece name.
   const renameUnique = (track, raw) => {
     const base = (raw || '').trim();
     if (!base || base === track.name) return;
-    const taken = new Set(song.tracks.filter((t) => t !== track).map((t) => t.name));
+    const taken = new Set(song.segments[0].tracks.filter((t) => t !== track).map((t) => t.name));
     let name = base;
     for (let i = 2; taken.has(name); i += 1) name = `${base} ${i}`;
-    updateTrack(song, track.id, { name });
+    updateTrack(song, firstSeg, track.id, { name });
   };
 
   for (const row of kept) {
     let track;
     if (row.kind === 'drum') {
-      track = addTrack(song, { kind: 'drum', gmKey: row.gmKey });
+      track = addTrack(song, firstSeg, { kind: 'drum', gmKey: row.gmKey });
     } else {
-      track = addTrack(song, { kind: 'gm', program: clamp(Math.round(row.program) || 0, 0, 127) });
+      track = addTrack(song, firstSeg, { kind: 'gm', program: clamp(Math.round(row.program) || 0, 0, 127) });
       renameUnique(track, midi.tracks[row.src]?.name);
     }
-    for (const seg of song.segments) {
-      const pass = song.segments.indexOf(seg);
-      for (const n of row.notes) {
-        if (Math.floor(n.step / chunkSteps) !== pass) continue;
-        const index = n.step % chunkSteps;
-        const pitch = row.kind === 'melodic' && snapToScale ? snapPitch(song, n.pitch) : n.pitch;
-        setCell(song, track.id, seg.id, index, { pitch, velocity: n.velocity });
-      }
+    for (const n of row.notes) {
+      const segIdx = Math.floor(n.step / chunkSteps);
+      if (segIdx >= segIds.length) continue; // beyond the kept segments
+      const index = n.step % chunkSteps;
+      const pitch = row.kind === 'melodic' && snapToScale ? snapPitch(song, n.pitch) : n.pitch;
+      setCell(song, segIds[segIdx], track.id, index, { pitch, velocity: n.velocity });
     }
   }
+
 
   return {
     song,
@@ -245,15 +247,20 @@ export async function importMidi(arrayBuffer, { snapToScale = false } = {}) {
 // ---------- export ----------
 
 export function exportMidi(song) {
-  // By design: SMF has no per-section state, so seg.soundOverrides/hiddenTracks are not carried.
+  // By design: SMF has no per-section state; per-segment programs ride as
+  // program changes at each section's start tick.
   const warnings = [];
-  const tempo = clamp(Math.round(song.tempo) || 120, 60, 200);
+  const tempo = clamp(Math.round(song.segments[0].tempo) || 120, 60, 200);
 
-  // Segment passes: repeat × (loop segments expand ONCE)
-  const passes = [];
+  // Segment passes laid end-to-end: repeat × (loop segments expand ONCE)
+  const passes = []; // {seg, startStep}
+  let startStep = 0;
   for (const seg of song.segments) {
     const n = seg.loop ? 1 : Math.max(1, Math.round(seg.repeat) || 1);
-    for (let i = 0; i < n; i += 1) passes.push(seg.id);
+    for (let i = 0; i < n; i += 1) {
+      passes.push({ seg, startStep });
+      startStep += seg.measures * STEPS_PER_MEASURE;
+    }
   }
 
   const builder = new MIDIBuilder({
@@ -262,44 +269,66 @@ export function exportMidi(song) {
   builder.setTempo(0, tempo);
   builder.addEvent(0, 0, MIDIMessageTypes.timeSignature, [4, 2, 24, 8]);
 
-  const melodic = song.tracks.filter((t) => t.sound.kind !== 'drum');
-  const drumTracks = song.tracks.filter((t) => t.sound.kind === 'drum');
-  if (melodic.length > MAX_MELODIC_EXPORT) {
-    warnings.push(`Skipped ${melodic.length - MAX_MELODIC_EXPORT} melodic tracks (limit ${MAX_MELODIC_EXPORT})`);
+  // Channel map: first-seen melodic (track identity → export channel),
+  // then the first drum track. A track's program change rides at every
+  // section start (SMF has no per-section state, so section sounds differ).
+  const channelOf = new Map();
+  const nameOf = new Map(); // channel → first-seen track name (rides in meta 3)
+  let melodicCount = 0;
+  let skipped = 0;
+  for (const seg of song.segments) {
+    for (const t of seg.tracks) {
+      if (channelOf.has(t)) continue;
+      if (t.sound.kind === 'drum') { channelOf.set(t, MIDI_DRUM_CHANNEL); continue; }
+      if (melodicCount >= MAX_MELODIC_EXPORT) { skipped += 1; continue; }
+      const ch = melodicCount < 9 ? melodicCount : melodicCount + 1; // skip GM drums
+      channelOf.set(t, ch);
+      nameOf.set(ch, t.name || 'Track');
+      melodicCount += 1;
+    }
   }
-  const melodicUsed = melodic.slice(0, MAX_MELODIC_EXPORT);
-  for (const t of melodicUsed) builder.addTrack(t.name || 'Track');
-  const hasDrums = drumTracks.length > 0;
-  if (hasDrums) builder.addTrack('Drums');
-  const drumTrackNo = melodicUsed.length + 1;
+  if (skipped > 0) warnings.push(`Skipped ${skipped} melodic tracks (limit ${MAX_MELODIC_EXPORT})`);
 
-  const emitCells = (trackNo, channel, cellFn) => {
-    passes.forEach((segId, pass) => {
-      const clip = cellFn(segId) || [];
+  const melodicChans = [...channelOf.values()].filter((c) => c !== MIDI_DRUM_CHANNEL).sort((a, b) => a - b);
+  const hasDrums = [...channelOf.values()].includes(MIDI_DRUM_CHANNEL);
+  const trackNoOf = new Map();
+  melodicChans.forEach((ch, i) => { trackNoOf.set(ch, i + 1); builder.addTrack(nameOf.get(ch) || 'Track'); });
+  if (hasDrums) { trackNoOf.set(MIDI_DRUM_CHANNEL, melodicChans.length + 1); builder.addTrack('Drums'); }
+
+  const sent = new Set(); // "channel:program|bank" — program/bank sent once per value
+  for (const { seg, startStep } of passes) {
+    const tick = startStep * EIGHTH;
+    for (const t of seg.tracks) {
+      const ch = channelOf.get(t);
+      if (ch === undefined) continue;
+      const trackNo = trackNoOf.get(ch);
+      if (t.sound.kind !== 'drum') {
+        const bank = t.sound.bank;
+        const bankKey = `${ch}:${bank ? `${bank.msb},${bank.lsb}` : ''}`;
+        if (bank && !sent.has(bankKey)) {
+          sent.add(bankKey);
+          builder.addEvent(tick, trackNo, MIDIMessageTypes.controllerChange | ch, [0, bank.msb]);
+          builder.addEvent(tick, trackNo, MIDIMessageTypes.controllerChange | ch, [32, bank.lsb]);
+        }
+        const program = clamp(Math.round(t.sound.program) || 0, 0, 127);
+        const progKey = `${ch}:${program}`;
+        if (!sent.has(progKey)) {
+          sent.add(progKey);
+          builder.programChange(tick, trackNo, ch, program);
+        }
+      }
+      // Tie-aware: a run of tie cells after an anchor exports as ONE note —
+      // note-on at the anchor, note-off at the run's end (playback semantics).
+      const clip = t.clip || [];
       for (let step = 0; step < clip.length; step += 1) {
         const cell = clip[step];
-        if (!cell) continue;
-        const tick = pass * SEG_STEPS * EIGHTH + step * EIGHTH;
-        builder.noteOn(tick, trackNo, channel, cell.pitch, clamp(Math.round(cell.velocity), 1, 127));
-        builder.noteOff(tick + EIGHTH, trackNo, channel, cell.pitch);
+        if (!cell || cell.extend === 2) continue; // tie: held by the anchor
+        let len = 1;
+        while (clip[step + len]?.extend === 2) len += 1;
+        const on = tick + step * EIGHTH;
+        builder.noteOn(on, trackNo, ch, cell.pitch, clamp(Math.round(cell.velocity), 1, 127));
+        builder.noteOff(on + len * EIGHTH, trackNo, ch, cell.pitch);
       }
-    });
-  };
-
-  melodicUsed.forEach((t, i) => {
-    // Channel 9 is the GM drum channel — skip it so a 10th+ melodic track
-    // doesn't come back as percussion on import.
-    const ch = i < 9 ? i : i + 1;
-    if (t.sound.bank) {
-      builder.addEvent(i + 1, 0, MIDIMessageTypes.controllerChange | ch, [0, t.sound.bank.msb]);
-      builder.addEvent(i + 1, 0, MIDIMessageTypes.controllerChange | ch, [32, t.sound.bank.lsb]);
-    }
-    builder.programChange(0, i + 1, ch, clamp(Math.round(t.sound.program) || 0, 0, 127));
-    emitCells(i + 1, ch, (segId) => t.clips[segId]);
-  });
-  if (hasDrums) {
-    for (const t of drumTracks) {
-      emitCells(drumTrackNo, MIDI_DRUM_CHANNEL, (segId) => t.clips[segId]);
     }
   }
 

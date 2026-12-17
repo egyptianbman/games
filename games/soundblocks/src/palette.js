@@ -33,7 +33,7 @@ export function createPalette({ container }) {
   let opts = null; // current open() options
   let mode = 'sound';
   let escHandler = null;
-  let scopeAllInput = null; // "apply to all sections" checkbox (existing-track flow)
+  // (v2: tracks live inside each segment — no cross-section scope checkbox)
 
   function close() {
     modal.hidden = true;
@@ -56,12 +56,11 @@ export function createPalette({ container }) {
     if (cb) cb(payload);
   }
 
-  // { sound, name?, allSections? } — callers default name to the picker label
+  // { sound, name? } — callers default name to the picker label
   function soundPick(sound, name) {
     const nm = name && name.trim();
     const payload = { sound };
     if (nm) payload.name = nm;
-    if (scopeAllInput && scopeAllInput.checked) payload.allSections = true;
     pick(payload);
   }
 
@@ -101,16 +100,7 @@ export function createPalette({ container }) {
       nameInput.placeholder = 'Track name (optional)';
       nameInput.setAttribute('aria-label', 'Track name');
     }
-    scopeAllInput = null;
-    let scopeLab = null;
-    if (opts && (opts.onDelete || opts.onMove)) {
-      scopeAllInput = document.createElement('input');
-      scopeAllInput.type = 'checkbox';
-      scopeLab = document.createElement('label');
-      scopeLab.className = 'sb-pal-scope';
-      scopeLab.title = 'Unchecked: this instrument applies to the current section only';
-      scopeLab.append(scopeAllInput, document.createTextNode(' Apply to all sections'));
-    }
+    // (the old "apply to all sections" checkbox died with v1 sound overrides)
 
     const filter = document.createElement('input');
     filter.type = 'search';
@@ -207,7 +197,6 @@ export function createPalette({ container }) {
 
     card.append(head, tabs);
     if (nameInput) card.append(nameInput);
-    if (scopeLab) card.append(scopeLab);
     card.append(filter, list);
 
     // Existing-track editing (main passes these; absent in add-track flow):
@@ -234,26 +223,14 @@ export function createPalette({ container }) {
           moveBtn('↓ Move down', 1, 'Move this track down one row'),
         );
       }
-      if (opts.onClearSection) {
-        const clr = document.createElement('button');
-        clr.type = 'button';
-        clr.className = 'sb-pal-item';
-        clr.textContent = 'Clear from section';
-        clr.title = 'Remove this instrument from the current section only: clears its notes here and hides the row in this section';
-        clr.style.cssText = 'flex:1;min-height:44px;border:1px solid var(--sb-border, #2c2c44);';
-        clr.addEventListener('click', () => {
-          const o = opts;
-          close(); // hides the modal, then the callback runs
-          o.onClearSection();
-        });
-        row.append(clr);
-      }
+    // (the old "Clear from section" button died with v1 hiddenTracks: in v2
+    // deleting the row IS the per-section removal)
       if (opts.onDelete) {
         const del = document.createElement('button');
         del.type = 'button';
         del.className = 'sb-pal-item';
         del.textContent = '✕ Delete track';
-        del.title = 'Remove this track and all of its notes from every section';
+        del.title = 'Remove this track and all of its notes from this section';
         del.style.cssText = 'flex:1;min-height:44px;border:1px solid #e5484d;color:#ff6b6f;';
         del.addEventListener('click', () => {
           const o = opts;
