@@ -214,9 +214,11 @@ export function runLengthAt(clip, index) {
   return n;
 }
 
-export function clearClip(song, segId, trackId, fromStep = 0) {
+/** Clear [fromStep, toStep) — toStep defaults to the end of the clip. */
+export function clearClip(song, segId, trackId, fromStep = 0, toStep) {
   const clip = getClip(song, segId, trackId);
-  for (let i = Math.max(0, fromStep); i < clip.length; i += 1) clip[i] = null;
+  const end = toStep == null ? clip.length : toStep;
+  for (let i = Math.max(0, fromStep); i < end; i += 1) clip[i] = null;
 }
 
 // ---------- scales ----------

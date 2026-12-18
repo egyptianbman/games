@@ -1,7 +1,7 @@
 // SoundBlocks — step-grid view. Renders ONLY the active segment's tracks.
 // Emits intents:
 //   cell-tap | cell-remove | cell-open | cell-pitch-preview | cell-pitch
-//   play-from | track-header | track-mute | track-solo | rec-target
+//   play-from | rec-range | track-header | track-mute | track-solo | rec-target
 // Pure helpers (noteName, scalePitches, dragPitchFrom, rowPitchOrigin) and the
 // gesture engine are exported for headless tests; DOM wiring is a thin layer.
 
@@ -306,13 +306,14 @@ function soundLabel(sound) {
 
 export function createGrid({ container, onIntent }) {
   let zoom = 1;
-  let view = null; // { song, activeSegmentId, selection, playhead, recMode, recTargets }
+  let view = null; // { song, activeSegmentId, selection, playhead, recMode, recTargets, recPicking, recRange }
   let structKey = '';
   let scaleP = [];
   let gestures = null;
   let cellEls = []; // per track: array of cell elements
   let headEls = []; // per track: row-header element
   let rowEls = []; // per track: row element
+  let headDragClick = false; // header drag just emitted rec-range — swallow its click
 
   function trackEmoji(sound) {
     if (sound.kind === 'drum') {
@@ -406,12 +407,14 @@ export function createGrid({ container, onIntent }) {
     for (let i = 0; i < steps; i += 1) {
       const c = document.createElement('div');
       c.className = 'sb-headcell';
+      c.dataset.step = String(i);
       const step = i % STEPS_PER_MEASURE;
       if (step === 0) {
         c.classList.add('beat1');
         c.textContent = String(i / STEPS_PER_MEASURE + 1);
         c.title = 'Play from this measure';
         c.addEventListener('click', (ev) => {
+          if (headDragClick) { headDragClick = false; return; } // drag consumed it
           if (gestures) gestures.headerClick(seg.id, i, ev);
         });
       } else if (step % 2 === 0) {
@@ -419,6 +422,40 @@ export function createGrid({ container, onIntent }) {
       }
       head.append(c);
     }
+
+    // pick-mode drag across measure headers → rec-range (record-range pick).
+    // Release on a DIFFERENT measure emits rec-range with measure-aligned
+    // step bounds and suppresses the follow-up click (so a drag never also
+    // fires play-from); same-measure release = plain click.
+    head.addEventListener('pointerdown', (e) => {
+      const c = e.target.closest && e.target.closest('.sb-headcell');
+      if (!c || !view || !view.recPicking) return;
+      e.preventDefault();
+      const segId = seg.id;
+      const a = Math.floor(Number(c.dataset.step) / STEPS_PER_MEASURE);
+      const up = (ev) => {
+        document.removeEventListener('pointerup', up);
+        document.removeEventListener('pointercancel', cancel);
+        const el = document.elementFromPoint(ev.clientX, ev.clientY);
+        const rel = el && el.closest ? el.closest('.sb-headcell') : null;
+        const b = rel ? Math.floor(Number(rel.dataset.step) / STEPS_PER_MEASURE) : a;
+        if (a === b) return; // same measure → plain click (play-from)
+        headDragClick = true;
+        // if the click lands on the row (mouse: common-ancestor targeting) no
+        // headcell handler clears the flag — drop it on the next tick anyway
+        setTimeout(() => { headDragClick = false; }, 0);
+        const lo = Math.min(a, b);
+        const hi = Math.max(a, b);
+        onIntent({ type: 'rec-range', segId,
+          fromStep: lo * STEPS_PER_MEASURE, toStep: hi * STEPS_PER_MEASURE + STEPS_PER_MEASURE - 1 });
+      };
+      const cancel = () => {
+        document.removeEventListener('pointerup', up);
+        document.removeEventListener('pointercancel', cancel);
+      };
+      document.addEventListener('pointerup', up);
+      document.addEventListener('pointercancel', cancel);
+    });
     scroll.append(head);
 
     const body = document.createElement('div');
@@ -641,9 +678,11 @@ export function createGrid({ container, onIntent }) {
       }
     });
 
-    // playhead column glow in the measure header
+    // playhead column glow + record-range tint in the measure header
+    const rr = view.recRange;
     container.querySelectorAll('.sb-headcell').forEach((c, i) => {
       c.classList.toggle('playhead', i === playIdx);
+      c.classList.toggle('sb-headcell-recrange', !!rr && i >= rr.from && i <= rr.to);
     });
   }
 

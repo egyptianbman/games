@@ -107,6 +107,8 @@ function viewNow() {
     playhead: transport.isPlaying ? transport.position() : null,
     recMode: rec.mode !== 'idle',
     recTargets: rec.trackIds,
+    recPicking: rec.mode === 'pick',
+    recRange: rec.mode !== 'idle' ? { from: rec.startStep, to: rec.rangeEnd } : null,
   };
 }
 
@@ -285,6 +287,9 @@ function handleGridIntent(it) {
           shell.toast('Recording targets the active section — switch to it first', 'warn');
         } else {
           rec.startStep = it.step;
+          // click = "there to the end" — widen any drag-narrowed range back out
+          const seg = history.song.segments.find((s) => s.id === activeSegId);
+          rec.rangeEnd = (seg?.measures || 1) * STEPS_PER_MEASURE - 1;
           shell.toast(`Recording starts at measure ${Math.floor(it.step / STEPS_PER_MEASURE) + 1}`, 'info');
         }
         break;
@@ -292,6 +297,18 @@ function handleGridIntent(it) {
       // mid-take re-anchor: the next note lands on the clicked measure
       if (rec.mode === 'rec') rec.originMs = performance.now() - it.step * rec.stepSec * 1000;
       playFrom(it.segId, it.step);
+      break;
+    case 'rec-range':
+      // measure-header drag: the take only writes inside [fromStep, toStep]
+      if (rec.mode !== 'pick') break; // mid-take clicks keep re-anchoring
+      if (it.segId !== activeSegId) {
+        shell.toast('Recording targets the active section — switch to it first', 'warn');
+        break;
+      }
+      rec.startStep = it.fromStep;
+      rec.rangeEnd = it.toStep;
+      shell.toast(`Recording measures ${Math.floor(it.fromStep / STEPS_PER_MEASURE) + 1}–${Math.floor(it.toStep / STEPS_PER_MEASURE) + 1}`, 'info');
+      renderAll();
       break;
     case 'track-header': {
       if (!track) return;
@@ -545,6 +562,7 @@ const rec = {
   trackIds: [],
   originMs: 0, // performance.now() at transport start — the grid's t=0
   startStep: 0, // measure-header pick while picking: the take's first note lands here
+  rangeEnd: 0, // last step index the take may write (drag across measure headers)
   stepSec: 0.25,
   steps: 0,
   open: new Map(), // pitch -> { onsetMs, velocity, channel } for held (sustaining) notes
@@ -592,7 +610,10 @@ function recNoteOff(pitch, tMs) {
   if (!note) return;
   rec.open.delete(pitch);
   liveNoteOff(note.channel, pitch); // stop the sustained voice on key/MIDI release
-  const cells = noteCells(note.onsetMs, tMs, rec.originMs, rec.stepSec, rec.steps, pitch, note.velocity);
+  // a note played outside the picked range is not recorded; a held note keeps
+  // its in-range tie cells when the release crosses rangeEnd
+  const cells = noteCells(note.onsetMs, tMs, rec.originMs, rec.stepSec, rec.steps, pitch, note.velocity)
+    .filter(([idx]) => idx >= rec.startStep && idx <= rec.rangeEnd);
   if (!cells.length) return;
   // one history entry per note: anchor + its tie chain together
   edit((s) => {
@@ -670,10 +691,11 @@ function beginTake() {
   endPreview(); // recording targets the editor song, never a demo preview
   engine.ensureContext(); // cold start: resume a suspended ctx under this trusted gesture
   ensureAudioReady(); // soundfont may still be decoding; first notes wait for it
-  // the take REPLACES the target rows from the anchor measure on: cleared as
-  // one undoable edit (Ctrl+Z) so old notes never play over — or mix into — it
+  // the take REPLACES the target rows inside the picked range [startStep,
+  // rangeEnd]: cleared as one undoable edit (Ctrl+Z) so old notes never play
+  // over — or mix into — it
   edit((s) => {
-    for (const tid of rec.trackIds) clearClip(s, seg.id, tid, rec.startStep);
+    for (const tid of rec.trackIds) clearClip(s, seg.id, tid, rec.startStep, rec.rangeEnd + 1);
   });
   rec.startedTransport = true;
   rec.mode = 'rec';
@@ -707,6 +729,7 @@ function armRecording(ids) {
   const fallback = (selection && tracks.find((t) => t.id === selection.trackId)) || tracks[0];
   rec.mode = 'pick';
   rec.trackIds = ids ?? [fallback.id];
+  rec.rangeEnd = (seg?.measures || 1) * STEPS_PER_MEASURE - 1;
   recAttachInputs();
   beginTake();
 }
@@ -735,11 +758,13 @@ const tb = shell.toolbar;
 tb.onTogglePlay(() => togglePlay());
 tb.onRecord(() => {
   if (rec.mode !== 'idle') { disarmRecording(); return; }
-  const tracks = history.song.segments.find((s) => s.id === activeSegId)?.tracks || [];
+  const seg = history.song.segments.find((s) => s.id === activeSegId);
+  const tracks = seg?.tracks || [];
   if (!tracks.length) { shell.toast('Add a track first', 'warn'); return; }
   rec.mode = 'pick';
   rec.trackIds = tracks.length === 1 ? [tracks[0].id] : [];
   rec.startStep = 0;
+  rec.rangeEnd = (seg?.measures || 1) * STEPS_PER_MEASURE - 1;
   recAttachInputs();
   engine.ensureContext(); // the Record click is a trusted gesture — resume audio here
   shell.toolbar.setRecording(true); // lit button = record mode on, waiting for a note

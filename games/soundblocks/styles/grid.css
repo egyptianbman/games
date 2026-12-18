@@ -74,6 +74,13 @@
   font-weight: 700;
 }
 
+/* record-range pick (drag across measure headers): the take writes only here */
+.sb-headcell.sb-headcell-recrange {
+  background: rgba(77, 201, 255, 0.18);
+  color: var(--sb-accent, #4dc9ff);
+  font-weight: 700;
+}
+
 /* rows */
 .sb-row {
   display: flex;

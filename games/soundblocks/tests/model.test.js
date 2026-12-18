@@ -309,6 +309,21 @@ assert.equal(TRACK_COLORS[0], '#ff5d8f');
   setCell(song, segId, t.id, 4, { pitch: 60, velocity: 50 });
   clearClip(song, segId, t.id);
   assert.ok(getClip(song, segId, t.id).every((c) => c === null));
+
+  // range clear: [fromStep, toStep) — partial clear keeps before-range cells,
+  // drops at/after from, respects the exclusive to
+  for (let i = 0; i < 8; i += 1) setCell(song, segId, t.id, i, { pitch: 60 + i, velocity: 100 });
+  clearClip(song, segId, t.id, 2, 5);
+  const clip = getClip(song, segId, t.id);
+  assert.equal(clip[0].pitch, 60, 'before range kept');
+  assert.equal(clip[1].pitch, 61, 'before range kept');
+  for (let i = 2; i < 5; i += 1) assert.equal(clip[i], null, `in-range ${i} cleared`);
+  assert.equal(clip[5].pitch, 65, 'exclusive to: step 5 kept');
+  assert.equal(clip[7].pitch, 67, 'past to kept');
+  // 4-arg call still clears to the end (presets.js / plain anchor)
+  clearClip(song, segId, t.id, 6);
+  assert.equal(clip[5].pitch, 65, 'before from kept');
+  assert.ok(clip.slice(6).every((c) => c === null), 'from → end cleared');
 }
 
 // ---------- scales ----------
