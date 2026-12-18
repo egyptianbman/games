@@ -30,6 +30,93 @@ const rail = createRail({ container: $('rail-container'), onIntent: handleRailIn
 const popover = createPopover({ container: $('popover-root') });
 const palette = createPalette({ container: $('palette-root') });
 
+// ---------- plain-language UI layer ----------
+// ponytail: toolbar buttons are located by the titles shell.js gives them at
+// build time; a renamed title in shell.js silently drops the tweak here.
+const toolbarEl = document.getElementById('toolbar');
+const undoBtn = toolbarEl.querySelector('[title="Undo"]');
+const redoBtn = toolbarEl.querySelector('[title="Redo"]');
+const zoomOutBtn = toolbarEl.querySelector('[title="Zoom out"]');
+const zoomInBtn = toolbarEl.querySelector('[title="Zoom in"]');
+
+// Zoom: [−] readout [+]. shell.js stamps '- 100%' onto both buttons via
+// tb.setZoom; main.js never calls it — updateZoomUI keeps the labels plain
+// and shows the current zoom once, between the buttons.
+const zoomReadout = document.createElement('span');
+zoomReadout.className = 'sb-btn';
+zoomReadout.title = 'how big the grid looks';
+zoomInBtn.before(zoomReadout);
+function updateZoomUI() {
+  zoomOutBtn.textContent = '−';
+  zoomInBtn.textContent = '+';
+  zoomReadout.textContent = `${Math.round(Math.max(0.5, Math.min(2, zoom)) * 100)}%`;
+}
+
+// Icons + plain-language titles for the toolbar controls.
+function relabel(title, icon, newTitle) {
+  const b = toolbarEl.querySelector(`[title="${title}"]`);
+  if (!b) return;
+  if (icon != null) b.textContent = icon;
+  if (newTitle) b.title = newTitle;
+}
+relabel('Export MIDI', '💾', 'save this song as a file');
+relabel('Import MIDI', '📥', 'load a .mid file into a new song');
+relabel('Share — copy a link that contains this song', '📤', 'copy a link that opens this exact song');
+relabel('Render song to WAV file', null, 'download the whole song as a WAV file');
+relabel('Swing — delay the offbeat eighths of this section', null, 'bounces the off-beats so it feels less robotic');
+relabel('Humanize — jitter note velocities for some life', null, 'slight random timing so it sounds played, not programmed');
+relabel('Measures per section', null, 'how many bars in this section');
+
+// Help modal: "?" left of the zoom controls; same close pattern as the
+// shell's own modals (Done, Escape, click outside).
+const helpBtn = document.createElement('button');
+helpBtn.type = 'button';
+helpBtn.className = 'sb-btn';
+helpBtn.textContent = '?';
+helpBtn.title = 'how SoundBlocks works';
+zoomOutBtn.before(helpBtn);
+helpBtn.addEventListener('click', () => {
+  const overlay = document.createElement('div');
+  overlay.className = 'sb-pal';
+  overlay.setAttribute('role', 'dialog');
+  overlay.setAttribute('aria-modal', 'true');
+  const card = document.createElement('div');
+  card.className = 'sb-pal-card';
+  const h = document.createElement('h2');
+  h.textContent = 'How SoundBlocks works';
+  card.append(h);
+  for (const line of [
+    'pick a track by clicking its circle',
+    'press ● and play to record over the loop',
+    'click empty cells to add notes, click notes to remove',
+    'drag across a row to record that range',
+    'use FX/Swing/Humanize to change the feel',
+    'use Share to send someone a link',
+  ]) {
+    const p = document.createElement('p');
+    p.textContent = line;
+    card.append(p);
+  }
+  const done = document.createElement('button');
+  done.type = 'button';
+  done.className = 'sb-btn primary';
+  done.textContent = 'Done';
+  done.addEventListener('click', close);
+  card.append(done);
+  overlay.append(card);
+  document.body.append(overlay);
+  const onKey = (e) => { if (e.key === 'Escape') close(); };
+  function close() {
+    overlay.remove();
+    document.removeEventListener('keydown', onKey);
+  }
+  document.addEventListener('keydown', onKey);
+  overlay.addEventListener('pointerdown', (e) => { if (e.target === overlay) close(); });
+});
+
+const tname = (t) => t?.name || 'track';
+const segName = (id) => history.song.segments.find((x) => x.id === id)?.name || 'section';
+
 // ---------- audio engine ----------
 // createEngine is ASYNC: it constructs the suspended AudioContext + worklet
 // and kicks off the font fetch. The await settles in milliseconds; the font
@@ -138,12 +225,39 @@ function renderAll() {
   if (seg) shell.toolbar.setSegment({ repeat: seg.repeat, loop: seg.loop, measures: seg.measures, swing: seg.swing });
   shell.toolbar.setKeyScale({ key: song.key, scale: song.scale });
   shell.toolbar.setUndoRedo({ canUndo: history.canUndo, canRedo: history.canRedo });
+  undoBtn.title = history.canUndo ? `Undo: ${pastLabels[pastLabels.length - 1] || 'edit'}` : 'Undo: nothing';
+  redoBtn.title = history.canRedo ? `Redo: ${futureLabels[futureLabels.length - 1] || 'edit'}` : 'Redo: nothing';
   grid.setZoom(zoom);
   if (autosaveArmed) scheduleAutosave();
 }
 
-function edit(fn) {
+// History entries are label-less in the model; keep a parallel label stack
+// here (all edit/undo/redo traffic routes through main.js) so the undo/redo
+// buttons can say what they will do. Stacks reset when a new song loads.
+let pastLabels = [];
+let futureLabels = [];
+
+function edit(label, fn) {
   history.edit(fn);
+  pastLabels.push(label);
+  if (pastLabels.length > 20) pastLabels.shift(); // mirrors createHistory's cap
+  futureLabels.length = 0;
+  renderAll();
+}
+
+function undoStep() {
+  if (!history.undo()) return;
+  futureLabels.push(pastLabels.pop() || 'edit');
+  selection = null;
+  popTarget = null;
+  renderAll();
+}
+
+function redoStep() {
+  if (!history.redo()) return;
+  pastLabels.push(futureLabels.pop() || 'edit');
+  selection = null;
+  popTarget = null;
   renderAll();
 }
 
@@ -234,7 +348,7 @@ function handleGridIntent(it) {
       // ramp window cells are consumed — no notes may be painted onto them
       if (rampLevelAt(clip, it.index) != null) return;
       const p = it.pitch ?? nearestRowPitch(track);
-      edit((s) => setCell(s, it.segId, it.trackId, it.index, { pitch: p, velocity: 100 }));
+      edit(`${tname(track)}: note`, (s) => setCell(s, it.segId, it.trackId, it.index, { pitch: p, velocity: 100 }));
       selection = { trackId: it.trackId, index: it.index };
       grid.render(viewNow());
       audition(track, p, 100, runDurSec(it.trackId, it.segId, it.index));
@@ -242,7 +356,7 @@ function handleGridIntent(it) {
     }
     case 'cell-remove': {
       // erase is allowed everywhere — consumed ramp cells included
-      edit((s) => setCell(s, it.segId, it.trackId, it.index, null));
+      edit(`${tname(trackById(it.trackId))}: note removed`, (s) => setCell(s, it.segId, it.trackId, it.index, null));
       if (selection && selection.trackId === it.trackId && selection.index === it.index) selection = null;
       break;
     }
@@ -252,7 +366,7 @@ function handleGridIntent(it) {
       // re-pitch is blocked on ramp-consumed cells
       if (rampLevelAt(clip, it.index) != null) break;
       const velocity = clip[it.index]?.velocity ?? 100;
-      edit((s) => setCell(s, it.segId, it.trackId, it.index, { pitch: it.toPitch, velocity }));
+      edit(`${tname(track)}: note`, (s) => setCell(s, it.segId, it.trackId, it.index, { pitch: it.toPitch, velocity }));
       selection = { trackId: it.trackId, index: it.index };
       grid.render(viewNow());
       audition(track, it.toPitch, velocity, runDurSec(it.trackId, it.segId, it.index));
@@ -324,7 +438,7 @@ function handleGridIntent(it) {
           : { kind: 'melodic', program: track.sound.program, bank: track.sound.bank },
         onPick: ({ sound, name }) => {
           const old = track.sound;
-          edit((s) => {
+          edit(`${tname(track)}: instrument`, (s) => {
             const sg = s.segments.find((x) => x.id === activeSegId);
             updateTrack(s, activeSegId, it.trackId, name ? { sound, name } : { sound });
             // A drum track IS its piece: cells carry gmKey as pitch, so
@@ -344,21 +458,21 @@ function handleGridIntent(it) {
         // editing an EXISTING track: reorder + delete (absent in add-track flow)
         canUp: tIdx > 0,
         canDown: tIdx >= 0 && tIdx < (seg?.tracks.length ?? 0) - 1,
-        onMove: (dir) => edit((s) => moveTrack(s, activeSegId, it.trackId, dir)),
+        onMove: (dir) => edit(`Move ${tname(track)}`, (s) => moveTrack(s, activeSegId, it.trackId, dir)),
         onDelete: () => {
           if (selection && selection.trackId === it.trackId) selection = null;
           if (popTarget && popTarget.trackId === it.trackId) { popTarget = null; popover.close(); }
-          edit((s) => removeTrack(s, activeSegId, it.trackId));
+          edit(`Remove track ${tname(track)}`, (s) => removeTrack(s, activeSegId, it.trackId));
         },
       });
       grid.render(viewNow());
       break;
     }
     case 'track-mute':
-      if (track) edit((s) => updateTrack(s, activeSegId, it.trackId, { mute: !track.mute }));
+      if (track) edit(`${tname(track)}: mute`, (s) => updateTrack(s, activeSegId, it.trackId, { mute: !track.mute }));
       break;
     case 'track-solo':
-      if (track) edit((s) => updateTrack(s, activeSegId, it.trackId, { solo: !track.solo }));
+      if (track) edit(`${tname(track)}: solo`, (s) => updateTrack(s, activeSegId, it.trackId, { solo: !track.solo }));
       break;
     case 'rec-target': {
       if (rec.mode !== 'pick' && rec.mode !== 'rec') break;
@@ -398,7 +512,7 @@ popover.onApply(({ pitch, velocity, ramp, extend, close }) => {
   const consumed = rampLevelAt(clip, index) != null;
   const p = pitch != null && !consumed ? pitch : (clip[index]?.pitch ?? nearestRowPitch(track, index));
   const v = velocity ?? 100;
-  edit((s) => setCell(s, segId, trackId, index, { pitch: p, velocity: v, ramp, extend }));
+  edit(`${tname(track)}: note`, (s) => setCell(s, segId, trackId, index, { pitch: p, velocity: v, ramp, extend }));
   selection = { trackId, index };
   audition(track, p, v);
   if (close !== false) popover.close();
@@ -414,7 +528,7 @@ popover.onPreview((p) => {
 popover.onTrash(() => {
   if (!popTarget) return;
   const { trackId, segId, index } = popTarget;
-  edit((s) => setCell(s, segId, trackId, index, null));
+  edit(`${tname(trackById(trackId, segId))}: note removed`, (s) => setCell(s, segId, trackId, index, null));
   if (selection && selection.trackId === trackId && selection.index === index) selection = null;
   popover.close();
 });
@@ -428,28 +542,28 @@ function handleRailIntent(it) {
       renderAll();
       break;
     case 'reorder':
-      edit((s) => moveSegment(s, it.fromId, it.toIndex));
+      edit('Reorder sections', (s) => moveSegment(s, it.fromId, it.toIndex));
       break;
     case 'duplicate':
-      edit((s) => {
+      edit('Duplicate section', (s) => {
         const seg = duplicateSegment(s, it.id);
         if (seg) activeSegId = seg.id;
       });
       break;
     case 'insert':
-      edit((s) => {
+      edit('Add section', (s) => {
         const seg = insertSegment(s, it.afterId ?? null);
         activeSegId = seg.id;
       });
       break;
     case 'remove':
-      edit((s) => removeSegment(s, it.id));
+      edit('Remove section', (s) => removeSegment(s, it.id));
       break;
     case 'rename':
-      edit((s) => renameSegment(s, it.id, it.name));
+      edit(`Rename section ${it.name}`, (s) => renameSegment(s, it.id, it.name));
       break;
     case 'setMeasures':
-      edit((s) => setSegmentMeasures(s, it.id, it.measures));
+      edit(`Measures ${segName(it.id)} ${it.measures}`, (s) => setSegmentMeasures(s, it.id, it.measures));
       break;
     // (round 7: the rail's 'play-section' and 'section-tempo' items are gone
     // — play scope lives in the toolbar caret, tempo in the toolbar input)
@@ -546,6 +660,8 @@ function loadSong(song) {
   }
   endPreview(); // a title-screen demo must not leak into the editor song
   history = createHistory(song);
+  pastLabels = [];
+  futureLabels = [];
   activeSegId = song.activeSegmentId;
   selection = null;
   popTarget = null;
@@ -618,7 +734,7 @@ function recNoteOff(pitch, tMs) {
     .filter(([idx]) => idx >= rec.startStep && idx <= rec.rangeEnd);
   if (!cells.length) return;
   // one history entry per note: anchor + its tie chain together
-  edit((s) => {
+  edit(`Recorded ${cells.length} note${cells.length === 1 ? '' : 's'} on ${tname(trackById(rec.trackIds[0], rec.segId))}`, (s) => {
     // multi-track: the same performance lands on EVERY saturated row
     for (const tid of rec.trackIds) {
       for (const [idx, cell] of cells) setCell(s, rec.segId, tid, idx, cell);
@@ -696,7 +812,7 @@ function beginTake() {
   // the take REPLACES the target rows inside the picked range [startStep,
   // rangeEnd]: cleared as one undoable edit (Ctrl+Z) so old notes never play
   // over — or mix into — it
-  edit((s) => {
+  edit(`Clear ${tname(trackById(rec.trackIds[0], seg.id))} steps ${rec.startStep + 1}–${rec.rangeEnd + 1}`, (s) => {
     for (const tid of rec.trackIds) clearClip(s, seg.id, tid, rec.startStep, rec.rangeEnd + 1);
   });
   rec.startedTransport = true;
@@ -775,7 +891,7 @@ tb.onRecord(() => {
     shell.toast('Click circles to pick rows — recording starts on your first note', 'info');
   }
 });
-tb.onTempo((n) => edit((s) => {
+tb.onTempo((n) => edit(`Tempo ${segName(activeSegId)} ${n}`, (s) => {
   const seg = s.segments.find((x) => x.id === activeSegId);
   if (seg) seg.tempo = n; // v2: tempo is per-section; the toolbar edits it
 }));
@@ -783,13 +899,13 @@ tb.onKeyScale(() => {
   palette.open({
     mode: 'key',
     current: { key: history.song.key, scale: history.song.scale },
-    onPick: ({ key, scale }) => edit((s) => { s.key = key; s.scale = scale; }),
+    onPick: ({ key, scale }) => edit(`Key ${key} ${scale}`, (s) => { s.key = key; s.scale = scale; }),
   });
 });
 tb.onSurprise(() => {
   if (!activeSegId) return;
   let used;
-  edit((s) => { used = surpriseSegment(s, activeSegId, undefined, (Date.now() >>> 0) || 1); });
+  edit(`Surprise ${segName(activeSegId)}`, (s) => { used = surpriseSegment(s, activeSegId, undefined, (Date.now() >>> 0) || 1); });
   shell.toast(`Surprise segment — ${used || 'random'}`, 'info');
 });
 
@@ -800,7 +916,7 @@ tb.onHumanize(() => {
   const seg = history.song.segments.find((s) => s.id === activeSegId);
   if (!seg) return;
   let n = 0;
-  edit((s) => {
+  edit(`Humanize ${segName(activeSegId)}`, (s) => {
     const sg = s.segments.find((x) => x.id === activeSegId);
     for (const t of sg.tracks) {
       for (const c of t.clip || []) {
@@ -817,25 +933,13 @@ tb.onHumanize(() => {
 tb.onSwing(() => {
   const seg = history.song.segments.find((s) => s.id === activeSegId);
   if (!seg) return;
-  shell.openSwingModal(seg.swing || 0, (v) => edit((s) => {
+  shell.openSwingModal(seg.swing || 0, (v) => edit(`Swing ${segName(activeSegId)} ${v}`, (s) => {
     const sg = s.segments.find((x) => x.id === activeSegId);
     if (sg) sg.swing = v; // v2: like tempo, swing is per-section
   }));
 });
-tb.onUndo(() => {
-  if (history.undo()) {
-    selection = null;
-    popTarget = null;
-    renderAll();
-  }
-});
-tb.onRedo(() => {
-  if (history.redo()) {
-    selection = null;
-    popTarget = null;
-    renderAll();
-  }
-});
+tb.onUndo(undoStep);
+tb.onRedo(redoStep);
 tb.onAddTrack(() => {
   const seg = history.song.segments.find((s) => s.id === activeSegId);
   if ((seg?.tracks.length ?? 0) >= MAX_TRACKS) {
@@ -845,7 +949,7 @@ tb.onAddTrack(() => {
   palette.open({
     mode: 'track',
     onPick: ({ sound, name }) => {
-      edit((s) => {
+      edit(`Add track ${name}`, (s) => {
         const t = addTrack(s, activeSegId, sound);
         if (t && name) updateTrack(s, activeSegId, t.id, { name });
       });
@@ -857,7 +961,7 @@ tb.onRepeat(() => {
   const seg = history.song.segments.find((s) => s.id === activeSegId);
   if (!seg) return;
   shell.openRepeatModal({ repeat: seg.repeat, loop: seg.loop }, ({ repeat, loop }) => {
-    edit((s) => {
+    edit(loop ? `Loop ${segName(seg.id)}` : `Repeat ${segName(seg.id)}`, (s) => {
       setSegmentRepeat(s, seg.id, repeat);
       setSegmentLoop(s, seg.id, loop);
     });
@@ -867,8 +971,29 @@ tb.onMeasures(() => {
   const seg = history.song.segments.find((s) => s.id === activeSegId);
   if (!seg) return;
   shell.openMeasuresModal(seg.measures, (measures) => {
-    edit((s) => setSegmentMeasures(s, seg.id, measures));
+    edit(`Measures ${segName(seg.id)} ${measures}`, (s) => setSegmentMeasures(s, seg.id, measures));
   });
+  // stepper [−] [input] [+]: steps by 1 inside the modal's 1..64 clamp and
+  // rides its existing 'change' apply path.
+  const input = document.body.querySelector(':scope > .sb-pal[role="dialog"] input[type="number"]');
+  if (input) {
+    input.setAttribute('title', 'how many bars in this section');
+    const step = (d) => {
+      input.value = String(Math.min(64, Math.max(1, (Math.round(Number(input.value)) || 1) + d)));
+      input.dispatchEvent(new Event('change'));
+    };
+    const mk = (txt, d, tip) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'sb-btn';
+      b.textContent = txt;
+      b.title = tip;
+      b.addEventListener('click', () => step(d));
+      return b;
+    };
+    input.before(mk('−', -1, 'fewer measures'));
+    input.after(mk('+', 1, 'more measures'));
+  }
 });
 tb.onExport(() => {
   const { bytes, warnings } = exportMidi(history.song);
@@ -927,21 +1052,26 @@ tb.onShare(async () => {
 // a share link replays the notes, not the mix). Contract: setReverbSend
 // 0..1 default 0; setCompressorEnabled default on.
 const fx = { reverb: 0, comp: true };
-tb.onFx(() => shell.openFxModal(fx, (patch) => {
-  if ('reverb' in patch) {
-    fx.reverb = patch.reverb;
-    engine.setReverbSend?.(patch.reverb);
-  }
-  if ('comp' in patch) {
-    fx.comp = patch.comp;
-    engine.setCompressorEnabled?.(patch.comp);
-  }
-}));
+tb.onFx(() => {
+  shell.openFxModal(fx, (patch) => {
+    if ('reverb' in patch) {
+      fx.reverb = patch.reverb;
+      engine.setReverbSend?.(patch.reverb);
+    }
+    if ('comp' in patch) {
+      fx.comp = patch.comp;
+      engine.setCompressorEnabled?.(patch.comp);
+    }
+  });
+  const dlg = document.body.querySelector(':scope > .sb-pal[role="dialog"]');
+  dlg?.querySelector('input[type="range"]')?.setAttribute('title', 'room echo — higher = bigger room');
+  dlg?.querySelector('input[type="checkbox"]')?.setAttribute('title', 'evens out loud and soft notes');
+});
 tb.onImport(() => pickMidi());
 tb.onZoom((delta) => {
   zoom = Math.max(0, Math.min(2, zoom + delta));
   grid.setZoom(zoom);
-  tb.setZoom(zoom);
+  updateZoomUI();
 });
 tb.onHome(() => {
   if (transport.isPlaying) {
@@ -954,7 +1084,7 @@ tb.onHome(() => {
   popover.close();
   shell.showTitle();
 });
-tb.setZoom(zoom);
+updateZoomUI();
 
 // ---------- MIDI import ----------
 function pickMidi() {
@@ -978,7 +1108,7 @@ function pickMidi() {
         stopPlayhead();
         shell.toolbar.setPlaying(false);
       }
-      edit((s) => Object.assign(s, imported));
+      edit('Import MIDI file', (s) => Object.assign(s, imported));
       activeSegId = history.song.activeSegmentId;
       selection = null;
       popTarget = null;
@@ -1039,23 +1169,20 @@ document.addEventListener('keydown', (e) => {
   const mod = e.ctrlKey || e.metaKey;
   if (mod && (e.key === 'z' || e.key === 'Z')) {
     e.preventDefault();
-    if (e.shiftKey) {
-      if (history.redo()) { selection = null; renderAll(); }
-    } else if (history.undo()) {
-      selection = null; renderAll();
-    }
+    if (e.shiftKey) redoStep();
+    else undoStep();
     return;
   }
   if (mod && (e.key === 'y' || e.key === 'Y')) {
     e.preventDefault();
-    if (history.redo()) { selection = null; renderAll(); }
+    redoStep();
     return;
   }
   if (e.key === 'Delete' || e.key === 'Backspace') {
     if (selection && selection.index != null) {
       e.preventDefault();
       // erase is allowed on consumed ramp cells (round 7)
-      edit((s) => setCell(s, activeSegId, selection.trackId, selection.index, null));
+      edit(`${tname(trackById(selection.trackId))}: note removed`, (s) => setCell(s, activeSegId, selection.trackId, selection.index, null));
     }
     return;
   }
