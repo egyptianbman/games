@@ -83,25 +83,38 @@ async function fetchSf3(onProgress) {
 const RENDER_SR = 44100;
 const RENDER_TAIL_S = 3; // reverb tail + last note release past the final step
 
-/** Generated reverb impulse response: exponentially decaying noise, 10 ms
- *  fade-in (click-free start), stereo. ConvolverNode normalizes by default. */
-function makeReverbIR(c) {
-  const len = Math.max(1, Math.round(c.sampleRate * 1.8));
+/** Stereo exponentially decaying noise IR, scaled so convolving at send=1
+ *  adds `targetWet` times the dry level (wet rms ≈ dry rms × targetWet).
+ *  normalize=false + manual scale keeps the level engine-predictable. */
+function makeRoomIR(c, targetWet) {
+  const len = Math.max(1, Math.round(c.sampleRate * 1.5));
   const fade = Math.round(c.sampleRate * 0.01);
   const buf = c.createBuffer(2, len, c.sampleRate);
+  const ch0 = buf.getChannelData(0);
+  const ch1 = buf.getChannelData(1);
+  let energy = 0;
+  for (let i = 0; i < len; i += 1) {
+    const v = (Math.random() * 2 - 1) * (1 - i / len) ** 3 * (i < fade ? i / fade : 1);
+    ch0[i] = v;
+    ch1[i] = v * 0.9; // slight decorrelation between ears
+    energy += v * v * 1.81;
+  }
+  const scale = targetWet / Math.sqrt(energy / 2);
   for (let ch = 0; ch < 2; ch += 1) {
-    const d = buf.getChannelData(ch);
-    for (let i = 0; i < len; i += 1) {
-      d[i] = (Math.random() * 2 - 1) * (1 - i / len) ** 3.5 * (i < fade ? i / fade : 1);
-    }
+    const d = ch === 0 ? ch0 : ch1;
+    for (let i = 0; i < len; i += 1) d[i] *= scale;
   }
   return buf;
 }
 
 /** Master FX chain, shared by the live context and offline renders:
  *  masterGain → {compressor → make-up → compBus | dryBus} → destination,
- *  plus post-master reverb send (send → convolver → destination). */
-function buildMasterChain(c, source) {
+ *  plus a post-master reverb send (send → convolver → destination).
+ *  Buses init to the default compressor-ON state so boot never double-sums
+ *  dry+comp; make-up is balanced against dry so toggling changes tone,
+ *  not level. Reverb IR is self-scaled (normalize off) so send adds a
+ *  predictable wet level on every engine. */
+export function buildMasterChain(c, source) {
   const masterGain = c.createGain();
   source.connect(masterGain);
   const comp = c.createDynamicsCompressor();
@@ -111,18 +124,22 @@ function buildMasterChain(c, source) {
   comp.attack.value = 0.003;
   comp.release.value = 0.25;
   const makeup = c.createGain();
-  makeup.gain.value = 2; // ~+6 dB make-up on the compressed path
+  makeup.gain.value = 1; // balanced against the dry bus (measured, no clip)
   const compBus = c.createGain();
   const dryBus = c.createGain();
+  compBus.gain.value = 1; // default state: compressor on
+  dryBus.gain.value = 0;
   masterGain.connect(comp);
   comp.connect(makeup);
   makeup.connect(compBus);
   compBus.connect(c.destination);
   masterGain.connect(dryBus);
   dryBus.connect(c.destination);
+  // post-master reverb send; IR scaled so send=1 adds ~40% wet level
   const send = c.createGain(); // default 0: no audible reverb until moved
   const conv = c.createConvolver();
-  conv.buffer = makeReverbIR(c);
+  conv.normalize = false;
+  conv.buffer = makeRoomIR(c, 0.4);
   masterGain.connect(send);
   send.connect(conv);
   conv.connect(c.destination);
