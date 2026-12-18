@@ -20,5 +20,18 @@ engine.setMasterVolume(0.8);
 engine.stopAll(); // silent engine: must no-op safely
 engine.stopAll(); // twice — still safe
 assert.equal(engine.now(), 0);
+// Master FX contract — the UI codes against these names; silent engine:
+// no-ops that never throw, out-of-range values clamped.
+assert.equal(typeof engine.setReverbSend, 'function');
+assert.equal(typeof engine.setCompressorEnabled, 'function');
+engine.setReverbSend(0.5);
+engine.setReverbSend(2); // out of range: clamped, no throw
+engine.setReverbSend(-1);
+engine.setReverbSend(undefined);
+engine.setCompressorEnabled(false);
+engine.setCompressorEnabled(true);
+// Render contract: exists; silent engine rejects with a clear error.
+assert.equal(typeof engine.renderSong, 'function');
+await assert.rejects(() => engine.renderSong({ segments: [] }), /silent/i);
 engine.dispose();
-console.log('audio.test.js: OK (silent degradation without WebAudio)');
+console.log('audio.test.js: OK (silent degradation, master FX + render contract)');

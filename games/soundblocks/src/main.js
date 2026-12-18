@@ -49,6 +49,8 @@ try {
   engine = {
     silent: true, ready: Promise.resolve(), ensureContext() {}, now: () => 0,
     scheduleNote() {}, noteOn() {}, noteOff() {}, setTrackVolume() {}, setMasterVolume() {}, dispose() {},
+    setReverbSend() {}, setCompressorEnabled() {},
+    renderSong: () => Promise.reject(new Error('audio engine is silent')),
   };
 }
 if (engine.silent) {
@@ -133,7 +135,7 @@ function renderAll() {
   // toolbar tempo/repeat/measures all mirror the ACTIVE segment (v2 has no
   // song-level tempo)
   shell.toolbar.setTempo(seg ? seg.tempo : 120);
-  if (seg) shell.toolbar.setSegment({ repeat: seg.repeat, loop: seg.loop, measures: seg.measures });
+  if (seg) shell.toolbar.setSegment({ repeat: seg.repeat, loop: seg.loop, measures: seg.measures, swing: seg.swing });
   shell.toolbar.setKeyScale({ key: song.key, scale: song.scale });
   shell.toolbar.setUndoRedo({ canUndo: history.canUndo, canRedo: history.canRedo });
   grid.setZoom(zoom);
@@ -790,6 +792,36 @@ tb.onSurprise(() => {
   edit((s) => { used = surpriseSegment(s, activeSegId, undefined, (Date.now() >>> 0) || 1); });
   shell.toast(`Surprise segment — ${used || 'random'}`, 'info');
 });
+
+// Humanize is an ACTION, not a mode: one undoable velocity jitter (±12,
+// clamped 1..127) across the active section's cells. Cells are grid-
+// quantized, so onset timing has nothing storable to jitter — velocity only.
+tb.onHumanize(() => {
+  const seg = history.song.segments.find((s) => s.id === activeSegId);
+  if (!seg) return;
+  let n = 0;
+  edit((s) => {
+    const sg = s.segments.find((x) => x.id === activeSegId);
+    for (const t of sg.tracks) {
+      for (const c of t.clip || []) {
+        if (!c) continue;
+        c.velocity = Math.min(127, Math.max(1, Math.round(c.velocity + Math.random() * 24 - 12)));
+        n += 1;
+      }
+    }
+  });
+  shell.toast(n ? `Humanized velocities — ${n} notes` : 'Nothing to humanize yet', n ? 'info' : 'warn');
+});
+
+// Swing: per-ACTIVE-section 0..0.7 (model clamps), applied by the scheduler.
+tb.onSwing(() => {
+  const seg = history.song.segments.find((s) => s.id === activeSegId);
+  if (!seg) return;
+  shell.openSwingModal(seg.swing || 0, (v) => edit((s) => {
+    const sg = s.segments.find((x) => x.id === activeSegId);
+    if (sg) sg.swing = v; // v2: like tempo, swing is per-section
+  }));
+});
 tb.onUndo(() => {
   if (history.undo()) {
     selection = null;
@@ -845,6 +877,66 @@ tb.onExport(() => {
   downloadMidi(bytes, `${base}.mid`);
   shell.toast('MIDI exported', 'info');
 });
+
+// Render: the engine renders offline (engine.renderSong contract) and hands
+// back a WAV Blob; the browser downloads it like the MIDI export does.
+tb.onRender(async () => {
+  if (engine.silent || typeof engine.renderSong !== 'function') {
+    shell.toast('Rendering needs the audio engine — not available here', 'error');
+    return;
+  }
+  shell.toast('Rendering…', 'info');
+  try {
+    const blob = await engine.renderSong(history.song);
+    const base = history.song.title.replace(/[^\w-]+/g, '-').replace(/^-+|-+$/g, '') || 'soundblocks';
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${base}.wav`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    shell.toast('WAV rendered', 'info');
+  } catch (e) {
+    shell.toast(`Render failed — ${e.message || 'unknown error'}`, 'error');
+  }
+});
+
+// Share: the whole song, deflated into the URL. base64url keeps the hash
+// URL-safe; the clipboard copy is best-effort (denied → show the URL).
+tb.onShare(async () => {
+  try {
+    const bytes = new TextEncoder().encode(JSON.stringify(history.song));
+    const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream('deflate-raw'));
+    const comp = new Uint8Array(await new Response(stream).arrayBuffer());
+    let bin = '';
+    for (const b of comp) bin += String.fromCharCode(b);
+    const payload = btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    location.hash = `#s=${payload}`;
+    try {
+      await navigator.clipboard.writeText(location.href);
+      shell.toast('Link copied — the song lives in the URL', 'info');
+    } catch {
+      shell.toast('Clipboard blocked — copy the address bar to share', 'warn');
+    }
+  } catch {
+    shell.toast('Could not build the share link', 'error');
+  }
+});
+
+// Master FX: session-only engine state (the song model doesn't carry it —
+// a share link replays the notes, not the mix). Contract: setReverbSend
+// 0..1 default 0; setCompressorEnabled default on.
+const fx = { reverb: 0, comp: true };
+tb.onFx(() => shell.openFxModal(fx, (patch) => {
+  if ('reverb' in patch) {
+    fx.reverb = patch.reverb;
+    engine.setReverbSend?.(patch.reverb);
+  }
+  if ('comp' in patch) {
+    fx.comp = patch.comp;
+    engine.setCompressorEnabled?.(patch.comp);
+  }
+}));
 tb.onImport(() => pickMidi());
 tb.onZoom((delta) => {
   zoom = Math.max(0, Math.min(2, zoom + delta));
@@ -1001,6 +1093,30 @@ function moveCursor(key) {
 shell.showTitle();
 renderAll();
 autosaveArmed = true;
+
+// Share links: '#s=<base64url of deflate-raw(song JSON)>' loads the song,
+// then clears the hash so later edits don't keep re-arming it. A broken link
+// must never take down boot.
+if (location.hash.startsWith('#s=')) {
+  (async () => {
+    try {
+      const p = location.hash.slice(3).replace(/-/g, '+').replace(/_/g, '/');
+      const bin = atob(p + '='.repeat((4 - (p.length % 4)) % 4));
+      const bytes = Uint8Array.from(bin, (ch) => ch.charCodeAt(0));
+      const text = await new Response(
+        new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw')),
+      ).text();
+      const song = deserializeSong(JSON.parse(text));
+      if (!song) throw new Error('invalid song');
+      loadSong(song);
+      shell.toast('Shared song loaded', 'info');
+    } catch {
+      shell.toast('Share link could not be read', 'error');
+    } finally {
+      window.history.replaceState(null, '', location.pathname + location.search);
+    }
+  })();
+}
 
 // ---------- debug handle (house convention; headless verification) ----------
 window.__sb = {

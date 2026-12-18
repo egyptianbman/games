@@ -36,6 +36,7 @@ export function defaultSegment(n = 0, tempo = 120) {
     tempo,
     repeat: 1,
     loop: false,
+    swing: 0,
     tracks: [],
   };
 }
@@ -382,6 +383,10 @@ function validateSong(s) {
     if (typeof seg.loop !== 'boolean') return false;
     if (!Number.isFinite(seg.tempo) || seg.tempo <= 0) return false;
     if (typeof seg.color !== 'string') return false;
+    // swing (per-section): optional; old saves and share links without it
+    // default to straight (0). Clamped to 0..0.7 — beyond that the offbeat
+    // lands past the next onbeat and the grid stops reading as a beat.
+    seg.swing = Number.isFinite(seg.swing) ? clamp(seg.swing, 0, 0.7) : 0;
     if (!Array.isArray(seg.tracks) || seg.tracks.length > MAX_TRACKS) return false;
     for (const t of seg.tracks) {
       if (typeof t.id !== 'string' || typeof t.name !== 'string') return false;

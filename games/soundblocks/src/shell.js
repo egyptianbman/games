@@ -224,6 +224,12 @@ export function createShell({ root = document.body } = {}) {
   repeatBtn.addEventListener('click', () => repeatCb && repeatCb());
   measuresBtn.addEventListener('click', () => measuresCb && measuresCb());
 
+  // Swing button: opens the swing modal for the ACTIVE section (label mirrors
+  // its swing amount, fed by setSegment).
+  const swingBtn = btn('⇢0%', 'Swing — delay the offbeat eighths of this section', 'sb-btn sb-seg-swing', null);
+  let swingCb = null;
+  swingBtn.addEventListener('click', () => swingCb && swingCb());
+
   // tiny modal over the palette backdrop styling (no new CSS)
   function smallModal(titleText) {
     const overlay = document.createElement('div');
@@ -299,6 +305,57 @@ export function createShell({ root = document.body } = {}) {
     c2.append(row, done);
   }
 
+  // Swing modal: slider 0–70 % (0 = straight) — applies live, Done closes.
+  function openSwingModal(swing, onSubmit) {
+    const { card: c2, close } = smallModal('Swing');
+    const row = document.createElement('div');
+    row.style.cssText = 'display:flex;gap:10px;align-items:center;';
+    const rng = document.createElement('input');
+    rng.type = 'range';
+    rng.min = '0';
+    rng.max = '70';
+    rng.value = String(Math.round(Math.min(0.7, Math.max(0, swing || 0)) * 100));
+    rng.setAttribute('aria-label', 'Swing amount (0 to 70 percent)');
+    const out = document.createElement('output');
+    out.className = 'sb-tempo-out';
+    out.textContent = `${rng.value}%`;
+    rng.addEventListener('input', () => { out.textContent = `${rng.value}%`; });
+    rng.addEventListener('change', () => onSubmit(Number(rng.value) / 100));
+    const done = btn('Done', 'Done', 'sb-btn primary', close);
+    row.append(rng, out);
+    c2.append(row, done);
+  }
+
+  // Master FX modal: reverb send 0–100 % + compressor toggle. Applies live
+  // to the engine (session-only — the song model doesn't store FX state).
+  function openFxModal({ reverb, comp }, onSubmit) {
+    const { card: c2, close } = smallModal('Master FX');
+    const row = document.createElement('div');
+    row.style.cssText = 'display:flex;gap:10px;align-items:center;';
+    const rng = document.createElement('input');
+    rng.type = 'range';
+    rng.min = '0';
+    rng.max = '100';
+    rng.value = String(Math.round((reverb || 0) * 100));
+    rng.setAttribute('aria-label', 'Reverb send (0 to 100 percent)');
+    const out = document.createElement('output');
+    out.className = 'sb-tempo-out';
+    out.textContent = `${rng.value}%`;
+    rng.addEventListener('input', () => { out.textContent = `${rng.value}%`; });
+    rng.addEventListener('change', () => onSubmit({ reverb: Number(rng.value) / 100 }));
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.checked = comp !== false;
+    box.setAttribute('aria-label', 'Compressor');
+    const lab = document.createElement('label');
+    lab.className = 'sb-pal-scope';
+    lab.append(box, document.createTextNode(' Compressor'));
+    box.addEventListener('change', () => onSubmit({ comp: box.checked }));
+    const done = btn('Done', 'Done', 'sb-btn primary', close);
+    row.append(rng, out, lab);
+    c2.append(row, done);
+  }
+
   const tempoWrap = document.createElement('label');
   tempoWrap.className = 'sb-tempo';
   const tempoInput = document.createElement('input');
@@ -327,6 +384,10 @@ export function createShell({ root = document.body } = {}) {
   let surpriseCb = null;
   surpriseBtn.addEventListener('click', () => surpriseCb && surpriseCb());
 
+  const humanizeBtn = btn('🎚', 'Humanize — jitter note velocities for some life', 'sb-btn', null);
+  let humanizeCb = null;
+  humanizeBtn.addEventListener('click', () => humanizeCb && humanizeCb());
+
   const undoBtn = btn('↩', 'Undo', 'sb-btn', null);
   const redoBtn = btn('↪', 'Redo', 'sb-btn', null);
   undoBtn.disabled = true;
@@ -344,6 +405,17 @@ export function createShell({ root = document.body } = {}) {
   const importBtn2 = btn('⤓', 'Import MIDI', 'sb-btn', null);
   let exportCb = null;
   let importCb = null;
+
+  const renderBtn = btn('⬇ WAV', 'Render song to WAV file', 'sb-btn', null);
+  const shareBtn = btn('🔗', 'Share — copy a link that contains this song', 'sb-btn', null);
+  let renderCb = null;
+  let shareCb = null;
+  renderBtn.addEventListener('click', () => renderCb && renderCb());
+  shareBtn.addEventListener('click', () => shareCb && shareCb());
+  const fxBtn = btn('FX', 'Master FX — reverb send and compressor', 'sb-btn', null);
+  let fxCb = null;
+  fxBtn.addEventListener('click', () => fxCb && fxCb());
+
   exportBtn.addEventListener('click', () => exportCb && exportCb());
   importBtn2.addEventListener('click', () => importCb && importCb());
 
@@ -358,9 +430,9 @@ export function createShell({ root = document.body } = {}) {
   homeBtn.addEventListener('click', () => homeCb && homeCb());
 
   toolbar.append(
-    playBtn, recordBtn, scopeBtn, tempoWrap, keyScaleBtn, surpriseBtn,
-    repeatBtn, measuresBtn, undoBtn, redoBtn,
-    addTrackBtn, exportBtn, importBtn2, zoomOutBtn, zoomInBtn, homeBtn,
+    playBtn, recordBtn, scopeBtn, tempoWrap, keyScaleBtn, surpriseBtn, humanizeBtn,
+    repeatBtn, measuresBtn, swingBtn, undoBtn, redoBtn,
+    addTrackBtn, exportBtn, renderBtn, fxBtn, importBtn2, shareBtn, zoomOutBtn, zoomInBtn, homeBtn,
   );
 
   function setKeyScaleLabel({ key, scale }) {
@@ -458,15 +530,19 @@ export function createShell({ root = document.body } = {}) {
       onTempo(f) { tempoCb = f; },
       setPlayScope(s) { setPlayScope(s); },
       onPlayScope(f) { scopeCb = f; },
-      setSegment({ repeat, loop, measures }) {
+      setSegment({ repeat, loop, measures, swing }) {
         repeatBtn.textContent = loop ? '↻∞' : `↻×${repeat}`;
         measuresBtn.textContent = `${measures} bars`;
+        swingBtn.textContent = `⇢${Math.round((swing || 0) * 100)}%`;
       },
       onRepeat(f) { repeatCb = f; },
       onMeasures(f) { measuresCb = f; },
       setKeyScale: setKeyScaleLabel,
       onKeyScale(f) { keyScaleCb = f; },
       onSurprise(f) { surpriseCb = f; },
+      onHumanize(f) { humanizeCb = f; },
+      onSwing(f) { swingCb = f; },
+      onFx(f) { fxCb = f; },
       onUndo(f) { undoCb = f; },
       onRedo(f) { redoCb = f; },
       setUndoRedo({ canUndo, canRedo }) {
@@ -474,6 +550,8 @@ export function createShell({ root = document.body } = {}) {
         redoBtn.disabled = !canRedo;
       },
       onAddTrack(f) { addTrackCb = f; },
+      onRender(f) { renderCb = f; },
+      onShare(f) { shareCb = f; },
       onExport(f) { exportCb = f; },
       onImport(f) { importCb = f; },
       onZoom(f) { zoomCb = f; },
@@ -492,7 +570,9 @@ export function createShell({ root = document.body } = {}) {
       },
     },
     openRepeatModal,
+    openSwingModal,
     openMeasuresModal,
+    openFxModal,
     toast,
     loading,
     sparkles,

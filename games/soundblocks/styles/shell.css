@@ -41,6 +41,11 @@
   padding: 0 6px;
 }
 
+/* range sliders inside modals (swing, FX reverb) */
+.sb-pal-card input[type='range'] {
+  width: 180px;
+}
+
 .sb-wordmark {
   margin: 0;
   font-size: clamp(2.2rem, 9vw, 3.6rem);

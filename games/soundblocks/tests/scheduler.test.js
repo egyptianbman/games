@@ -538,5 +538,36 @@ withFakeTimers((tick) => {
   tr.stop();
 });
 
+// ── swing: offbeat (odd) steps start late; the playhead matches ──────────
+withFakeTimers((tick) => {
+  const song = fixture({ tempo: 120, tracks: [{ kind: 'gm', program: 0, cells: { 1: [62, 100], 2: [64, 100] } }] });
+  song.segments[0].swing = 0.7; // max: offbeat delayed by 0.35 × step (0.0875 s)
+  const engine = fakeEngine();
+  const tr = createTransport({ getSong: () => song, engine });
+  tr.play();
+  // step 1 (odd) lands at 0.25 + 0.0875 = 0.3375 s; step 2 stays on grid
+  engine.advance(0.3); tick();
+  assert.deepEqual(notesOf(engine.events).map((e) => e.startSec), [0.3375]);
+  engine.advance(0.1); tick(); // 0.4 < 0.5: step 2 (onbeat, 0.5 s) not yet in horizon
+  assert.equal(notesOf(engine.events).length, 1);
+  engine.advance(0.15); tick();
+  assert.deepEqual(notesOf(engine.events).map((e) => e.startSec), [0.3375, 0.5]);
+  tr.stop();
+});
+
+withFakeTimers((tick) => {
+  const song = fixture({ tempo: 120, tracks: [] });
+  song.segments[0].swing = 0.7; // offbeat delayed 0.35 × step
+  const engine = fakeEngine();
+  const tr = createTransport({ getSong: () => song, engine });
+  tr.play();
+  // no outputLatency: heard = now. At 0.30 s the playhead is still step 0
+  // (straight clock would already say step 1)
+  engine.advance(0.3); tick();
+  assert.equal(tr.position().index, 0, 'swing delays the highlight into the offbeat');
+  engine.advance(0.05); tick(); // 0.35 ≥ 0.3375
+  assert.equal(tr.position().index, 1, 'offbeat highlights from its swung start');
+  tr.stop();
+});
 
 console.log('scheduler.test.js: all tests passed');

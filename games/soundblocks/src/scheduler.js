@@ -87,7 +87,10 @@ export function createTransport({ getSong, engine }) {
     const song = getSong();
     const seg = song.segments[cur.segIdx];
     const sd = cur.sd;
-    const startSec = cur.passStart + cur.stepIndex * sd;
+    // swing: odd (offbeat) eighth steps start late by swing×½×step (spec:
+    // 0..0.7). Notes and the playhead (position() inverts this) share it.
+    const swing = (seg.swing || 0) * 0.5;
+    const startSec = cur.passStart + (cur.stepIndex + (cur.stepIndex % 2 === 1 ? swing : 0)) * sd;
     const anySolo = seg.tracks.some((t) => t.solo);
     seg.tracks.forEach((track, i) => {
       if (track.mute || (anySolo && !track.solo)) return;
@@ -219,7 +222,13 @@ export function createTransport({ getSong, engine }) {
       const steps = seg.measures * STEPS_PER_MEASURE;
       // same audible clock as tick(): the highlight matches the HEARD audio,
       // not the scheduling clock (fake engines without outputLatency → 0)
-      const index = Math.min(steps - 1, Math.max(0, Math.floor(((engine.now() - (engine.outputLatency ?? 0)) - live.passStart) / live.sd)));
+      const dt = (engine.now() - (engine.outputLatency ?? 0)) - live.passStart;
+      // swing boundary check mirrors scheduleStep(): floor(dt/sd) is the
+      // played step only once its (possibly delayed) start has passed
+      const sw = (seg.swing || 0) * 0.5;
+      let j = Math.floor(dt / live.sd);
+      if (j % 2 === 1 && dt < (j + sw) * live.sd) j -= 1;
+      const index = Math.min(steps - 1, Math.max(0, j));
       return { segmentId: seg.id, index, passIndex: live.passIndex, segmentCount: song.segments.length };
     },
     channelFor,
