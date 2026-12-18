@@ -4,7 +4,7 @@ import {
   createSong, createHistory, addTrack, updateTrack, removeTrack, moveTrack,
   insertSegment, duplicateSegment, removeSegment, moveSegment,
   setSegmentRepeat, setSegmentLoop, renameSegment, setSegmentMeasures,
-  setCell, runLengthAt, rampLevelAt, stepSeconds, scalePitches, MAX_TRACKS,
+  setCell, clearClip, runLengthAt, rampLevelAt, stepSeconds, scalePitches, MAX_TRACKS,
   STEPS_PER_MEASURE, deserializeSong,
 } from './model.js';
 import {
@@ -279,6 +279,18 @@ function handleGridIntent(it) {
       break;
     }
     case 'play-from':
+      if (rec.mode === 'pick') {
+        // record armed: clicking a measure anchors where the take starts
+        if (it.segId !== activeSegId) {
+          shell.toast('Recording targets the active section — switch to it first', 'warn');
+        } else {
+          rec.startStep = it.step;
+          shell.toast(`Recording starts at measure ${Math.floor(it.step / STEPS_PER_MEASURE) + 1}`, 'info');
+        }
+        break;
+      }
+      // mid-take re-anchor: the next note lands on the clicked measure
+      if (rec.mode === 'rec') rec.originMs = performance.now() - it.step * rec.stepSec * 1000;
       playFrom(it.segId, it.step);
       break;
     case 'track-header': {
@@ -532,6 +544,7 @@ const rec = {
   segId: null,
   trackIds: [],
   originMs: 0, // performance.now() at transport start — the grid's t=0
+  startStep: 0, // measure-header pick while picking: the take's first note lands here
   stepSec: 0.25,
   steps: 0,
   open: new Map(), // pitch -> { onsetMs, velocity, channel } for held (sustaining) notes
@@ -643,8 +656,9 @@ function recDetachInputs() {
   rec.midiInputs = [];
 }
 
-// The take begins on the FIRST note while in pick mode: origin = that onset, so
-// the first note lands on step 0 and the grid never scrolls before you play.
+// The take begins on the FIRST note while in pick mode: origin = that onset
+// minus rec.startStep, so the first note lands on the picked measure (step 0
+// by default) and the grid never scrolls before you play.
 function beginTake() {
   const seg = history.song.segments.find((s) => s.id === activeSegId);
   if (!seg) return false;
@@ -652,18 +666,23 @@ function beginTake() {
     shell.toast('Click a circle to pick what to record into', 'warn');
     return false;
   }
-  if (transport.isPlaying) { transport.stop(); stopPlayhead(); } // record starts at step 0
+  if (transport.isPlaying) { transport.stop(); stopPlayhead(); }
   endPreview(); // recording targets the editor song, never a demo preview
   engine.ensureContext(); // cold start: resume a suspended ctx under this trusted gesture
   ensureAudioReady(); // soundfont may still be decoding; first notes wait for it
+  // the take REPLACES what is on the target rows: cleared as one undoable
+  // edit (Ctrl+Z) so old notes never play over — or mix into — the take
+  edit((s) => {
+    for (const tid of rec.trackIds) clearClip(s, seg.id, tid);
+  });
   rec.startedTransport = true;
   rec.mode = 'rec';
   rec.segId = seg.id;
   rec.open = new Map();
   rec.stepSec = stepSeconds(seg);
   rec.steps = seg.measures * STEPS_PER_MEASURE;
-  rec.originMs = performance.now();
-  transport.play({ scope: 'segment', segId: seg.id, step: 0 });
+  rec.originMs = performance.now() - rec.startStep * rec.stepSec * 1000;
+  transport.play({ scope: 'segment', segId: seg.id, step: rec.startStep });
   shell.toolbar.setPlaying(true);
   startPlayhead();
   shell.toolbar.setRecording(true);
@@ -720,6 +739,7 @@ tb.onRecord(() => {
   if (!tracks.length) { shell.toast('Add a track first', 'warn'); return; }
   rec.mode = 'pick';
   rec.trackIds = tracks.length === 1 ? [tracks[0].id] : [];
+  rec.startStep = 0;
   recAttachInputs();
   engine.ensureContext(); // the Record click is a trusted gesture — resume audio here
   shell.toolbar.setRecording(true); // lit button = record mode on, waiting for a note
