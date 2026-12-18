@@ -670,10 +670,10 @@ function beginTake() {
   endPreview(); // recording targets the editor song, never a demo preview
   engine.ensureContext(); // cold start: resume a suspended ctx under this trusted gesture
   ensureAudioReady(); // soundfont may still be decoding; first notes wait for it
-  // the take REPLACES what is on the target rows: cleared as one undoable
-  // edit (Ctrl+Z) so old notes never play over — or mix into — the take
+  // the take REPLACES the target rows from the anchor measure on: cleared as
+  // one undoable edit (Ctrl+Z) so old notes never play over — or mix into — it
   edit((s) => {
-    for (const tid of rec.trackIds) clearClip(s, seg.id, tid);
+    for (const tid of rec.trackIds) clearClip(s, seg.id, tid, rec.startStep);
   });
   rec.startedTransport = true;
   rec.mode = 'rec';
