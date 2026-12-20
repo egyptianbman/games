@@ -3,7 +3,8 @@
 // never throw. Then a fake localStorage proves round-trips + corruption handling.
 import { strict as assert } from 'node:assert';
 import {
-  saveAutosave, loadAutosave, saveSlot, loadSlot, listSlots, deleteSlot,
+  saveAutosave, loadAutosave,
+  listLibrary, saveLibrarySong, loadLibrarySong, renameLibrarySong, deleteLibrarySong,
 } from '../src/storage.js';
 import { createSong, addTrack, setCell, serializeSong, deserializeSong } from '../src/model.js';
 
@@ -26,16 +27,11 @@ const savedLS = globalThis.localStorage;
   delete globalThis.localStorage;
   assert.equal(saveAutosave(fixture()), false);
   assert.equal(loadAutosave(), null);
-  assert.equal(saveSlot(1, fixture()), false);
-  assert.equal(loadSlot(1), null);
-  jsonEq(listSlots(), [null, null, null]);
-  assert.equal(deleteSlot(1), false);
-  // invalid slot numbers: no throw
-  for (const n of [0, 4, -1, 1.5, NaN, '1', null]) {
-    assert.equal(saveSlot(n, fixture()), false);
-    assert.equal(loadSlot(n), null);
-    assert.equal(deleteSlot(n), false);
-  }
+  jsonEq(listLibrary(), []);
+  assert.equal(saveLibrarySong('x', fixture()).ok, false);
+  assert.equal(loadLibrarySong('nope'), null);
+  assert.equal(renameLibrarySong('nope', 'y'), false);
+  assert.equal(deleteLibrarySong('nope'), false);
   assert.equal(saveAutosave(null), false);
 }
 
@@ -54,23 +50,48 @@ const savedLS = globalThis.localStorage;
   assert.equal(back.title, 'Saved Song');
   jsonEq(back, JSON.parse(JSON.stringify(song)));
 
-  assert.equal(saveSlot(1, song), true);
-  assert.equal(saveSlot(3, fixture()), true);
-  assert.equal(loadSlot(1).title, 'Saved Song');
-  assert.equal(loadSlot(2), null);
-  assert.equal(loadSlot(3).title, 'Saved Song');
+  // library CRUD round-trip
+  const r1 = saveLibrarySong('Alpha', song);
+  assert.equal(r1.ok, true);
+  assert.equal(r1.dropped, 0);
+  const r2 = saveLibrarySong('Beta', fixture());
+  assert.equal(r2.ok, true);
+  let lib = listLibrary();
+  assert.equal(lib.length, 2);
+  assert.equal(lib[0].name, 'Beta'); // newest first
+  assert.equal(lib[1].name, 'Alpha');
+  const alpha = lib[1];
+  assert.equal(typeof alpha.id, 'string');
+  assert.equal(typeof alpha.savedAt, 'number');
+  jsonEq(loadLibrarySong(alpha.id), JSON.parse(JSON.stringify(song)));
+  assert.equal(loadLibrarySong('missing'), null);
 
-  const slots = listSlots();
-  assert.equal(slots.length, 3);
-  assert.equal(slots[0].n, 1);
-  assert.equal(slots[0].title, 'Saved Song');
-  assert.equal(typeof slots[0].savedAt, 'number');
-  assert.equal(slots[1], null);
-  assert.equal(slots[2].title, 'Saved Song');
+  // rename
+  assert.equal(renameLibrarySong(alpha.id, 'Renamed'), true);
+  assert.equal(listLibrary().find((e) => e.id === alpha.id).name, 'Renamed');
+  assert.equal(renameLibrarySong('missing', 'x'), false);
 
-  assert.equal(deleteSlot(1), true);
-  assert.equal(loadSlot(1), null);
-  assert.equal(listSlots()[0], null);
+  // upsert by name replaces (new id), no duplicate
+  saveLibrarySong('Renamed', fixture());
+  const renamed = listLibrary().find((e) => e.name === 'Renamed');
+  assert.equal(listLibrary().length, 2);
+  assert.notEqual(renamed.id, alpha.id);
+
+  // delete
+  assert.equal(deleteLibrarySong(renamed.id), true);
+  assert.equal(deleteLibrarySong(renamed.id), false);
+  assert.equal(listLibrary().length, 1);
+
+  // cap: 20 newest-wins, dropped flag counts evictions
+  let lastDropped = 0;
+  for (let i = 0; i < 22; i += 1) {
+    lastDropped = saveLibrarySong(`Song ${i}`, song).dropped;
+  }
+  lib = listLibrary();
+  assert.equal(lib.length, 20);
+  assert.equal(lib[0].name, 'Song 21');
+  assert.equal(lib[19].name, 'Song 2');
+  assert.equal(lastDropped, 1); // 1 pre-existing entry + 22 saves → 1 eviction
 
   // track ORDER survives save+load (slot + autosave), through the model
   // validation pass too — regression pin for "re-loading changes order".
@@ -79,8 +100,8 @@ const savedLS = globalThis.localStorage;
     const progs = [48, 32, 0];
     const ids = progs.map((p) => addTrack(ordered, ordered.segments[0].id, { kind: 'gm', program: p }).id);
     saveAutosave(ordered);
-    saveSlot(1, ordered);
-    for (const back of [loadAutosave(), loadSlot(1)]) {
+    saveLibrarySong('Order', ordered);
+    for (const back of [loadAutosave(), loadLibrarySong(listLibrary()[0].id)]) {
       jsonEq(back.segments[0].tracks.map((t) => t.id), ids);
       jsonEq(back.segments[0].tracks.map((t) => t.sound.program), progs);
       const validated = deserializeSong(serializeSong(back));
@@ -89,10 +110,10 @@ const savedLS = globalThis.localStorage;
   }
 
   // corrupt payloads → null, no throw
-  store.set('soundblocks:slot:2', '{not json');
-  assert.equal(loadSlot(2), null);
-  store.set('soundblocks:slot:2', JSON.stringify({ junk: true }));
-  assert.equal(loadSlot(2), null);
+  store.set('soundblocks:library', '{not json');
+  jsonEq(listLibrary(), []);
+  store.set('soundblocks:library', JSON.stringify([{ junk: true }, { id: 'a', song: fixture() }]));
+  assert.equal(listLibrary().length, 1); // malformed entries filtered out
   store.set('soundblocks:autosave', '[]');
   assert.equal(loadAutosave(), null);
 
@@ -104,10 +125,41 @@ const savedLS = globalThis.localStorage;
   };
   assert.equal(saveAutosave(song), false);
   assert.equal(loadAutosave(), null);
-  assert.equal(saveSlot(1, song), false);
-  assert.equal(loadSlot(1), null);
-  jsonEq(listSlots(), [null, null, null]);
-  assert.equal(deleteSlot(1), false);
+  jsonEq(listLibrary(), []);
+  assert.equal(saveLibrarySong('x', song).ok, false);
+  assert.equal(loadLibrarySong('a'), null);
+  assert.equal(renameLibrarySong('a', 'b'), false);
+  assert.equal(deleteLibrarySong('a'), false);
+}
+
+// ---------- legacy slot migration ----------
+{
+  const store = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: (k) => store.delete(k),
+  };
+  const song = fixture();
+  for (const n of [1, 2, 3]) {
+    store.set(`soundblocks:slot:${n}`, JSON.stringify({ savedAt: 1000 + n, song }));
+  }
+  const lib = listLibrary();
+  assert.equal(lib.length, 3);
+  jsonEq(lib.map((e) => e.name), ['Slot 3', 'Slot 2', 'Slot 1']); // newest savedAt first
+  for (const n of [1, 2, 3]) {
+    assert.equal(store.has(`soundblocks:slot:${n}`), false, `slot ${n} deleted`);
+  }
+  jsonEq(loadLibrarySong(lib[0].id), JSON.parse(JSON.stringify(song)));
+  // idempotent: second call changes nothing
+  assert.equal(listLibrary().length, 3);
+
+  // migration does NOT clobber an existing library
+  store.clear();
+  store.set('soundblocks:library', JSON.stringify([{ id: 'keep', name: 'Keep', savedAt: 5, song }]));
+  store.set('soundblocks:slot:1', JSON.stringify({ savedAt: 9, song }));
+  assert.equal(listLibrary().length, 1);
+  assert.equal(store.has('soundblocks:slot:1'), true); // untouched, library wins
 }
 
 // restore env for other test files in the same kernel

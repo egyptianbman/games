@@ -8,7 +8,8 @@ import {
   STEPS_PER_MEASURE, deserializeSong,
 } from './model.js';
 import {
-  saveAutosave, loadAutosave, saveSlot, loadSlot, deleteSlot,
+  saveAutosave, loadAutosave, listLibrary, saveLibrarySong,
+  loadLibrarySong, renameLibrarySong, deleteLibrarySong,
 } from './storage.js';
 import { DEMOS, surpriseSegment } from './presets.js';
 import { createEngine } from './audio.js';
@@ -30,89 +31,6 @@ const rail = createRail({ container: $('rail-container'), onIntent: handleRailIn
 const popover = createPopover({ container: $('popover-root') });
 const palette = createPalette({ container: $('palette-root') });
 
-// ---------- plain-language UI layer ----------
-// ponytail: toolbar buttons are located by the titles shell.js gives them at
-// build time; a renamed title in shell.js silently drops the tweak here.
-const toolbarEl = document.getElementById('toolbar');
-const undoBtn = toolbarEl.querySelector('[title="Undo"]');
-const redoBtn = toolbarEl.querySelector('[title="Redo"]');
-const zoomOutBtn = toolbarEl.querySelector('[title="Zoom out"]');
-const zoomInBtn = toolbarEl.querySelector('[title="Zoom in"]');
-
-// Zoom: [−] readout [+]. shell.js stamps '- 100%' onto both buttons via
-// tb.setZoom; main.js never calls it — updateZoomUI keeps the labels plain
-// and shows the current zoom once, between the buttons.
-const zoomReadout = document.createElement('span');
-zoomReadout.className = 'sb-btn';
-zoomReadout.title = 'how big the grid looks';
-zoomInBtn.before(zoomReadout);
-function updateZoomUI() {
-  zoomOutBtn.textContent = '−';
-  zoomInBtn.textContent = '+';
-  zoomReadout.textContent = `${Math.round(Math.max(0.5, Math.min(2, zoom)) * 100)}%`;
-}
-
-// Icons + plain-language titles for the toolbar controls.
-function relabel(title, icon, newTitle) {
-  const b = toolbarEl.querySelector(`[title="${title}"]`);
-  if (!b) return;
-  if (icon != null) b.textContent = icon;
-  if (newTitle) b.title = newTitle;
-}
-relabel('Export MIDI', '💾', 'save this song as a file');
-relabel('Import MIDI', '📥', 'load a .mid file into a new song');
-relabel('Share — copy a link that contains this song', '📤', 'copy a link that opens this exact song');
-relabel('Render song to WAV file', null, 'download the whole song as a WAV file');
-relabel('Swing — delay the offbeat eighths of this section', null, 'bounces the off-beats so it feels less robotic');
-relabel('Humanize — jitter note velocities for some life', null, 'slight random timing so it sounds played, not programmed');
-relabel('Measures per section', null, 'how many bars in this section');
-
-// Help modal: "?" left of the zoom controls; same close pattern as the
-// shell's own modals (Done, Escape, click outside).
-const helpBtn = document.createElement('button');
-helpBtn.type = 'button';
-helpBtn.className = 'sb-btn';
-helpBtn.textContent = '?';
-helpBtn.title = 'how SoundBlocks works';
-zoomOutBtn.before(helpBtn);
-helpBtn.addEventListener('click', () => {
-  const overlay = document.createElement('div');
-  overlay.className = 'sb-pal';
-  overlay.setAttribute('role', 'dialog');
-  overlay.setAttribute('aria-modal', 'true');
-  const card = document.createElement('div');
-  card.className = 'sb-pal-card';
-  const h = document.createElement('h2');
-  h.textContent = 'How SoundBlocks works';
-  card.append(h);
-  for (const line of [
-    'pick a track by clicking its circle',
-    'press ● and play to record over the loop',
-    'click empty cells to add notes, click notes to remove',
-    'drag across a row to record that range',
-    'use FX/Swing/Humanize to change the feel',
-    'use Share to send someone a link',
-  ]) {
-    const p = document.createElement('p');
-    p.textContent = line;
-    card.append(p);
-  }
-  const done = document.createElement('button');
-  done.type = 'button';
-  done.className = 'sb-btn primary';
-  done.textContent = 'Done';
-  done.addEventListener('click', close);
-  card.append(done);
-  overlay.append(card);
-  document.body.append(overlay);
-  const onKey = (e) => { if (e.key === 'Escape') close(); };
-  function close() {
-    overlay.remove();
-    document.removeEventListener('keydown', onKey);
-  }
-  document.addEventListener('keydown', onKey);
-  overlay.addEventListener('pointerdown', (e) => { if (e.target === overlay) close(); });
-});
 
 const tname = (t) => t?.name || 'track';
 const segName = (id) => history.song.segments.find((x) => x.id === id)?.name || 'section';
@@ -211,6 +129,42 @@ function scheduleAutosave() {
   autosaveTimer = setTimeout(() => saveAutosave(history.song), 1000);
 }
 
+
+// Empty-state guidance: with zero tracks the grid is a black void and a
+// first-time visitor has nothing to aim at. Overlay a card that names the
+// first action; it disappears the moment a track exists.
+let emptyCard = null;
+let addBtnEl = null; // cached top-bar add button (static; avoids per-edit querySelector)
+
+function toggleEmptyState(seg) {
+  const show = !!seg && seg.tracks.length === 0;
+  if (!emptyCard) {
+    emptyCard = document.createElement('div');
+    emptyCard.className = 'sb-empty';
+    const title = document.createElement('p');
+    title.className = 'sb-empty-title';
+    title.textContent = 'Make your first beat';
+    const line = document.createElement('p');
+    line.className = 'sb-empty-line';
+    line.textContent = 'Add a track, then press ● and play along — your notes land on its row.';
+    const add = document.createElement('button');
+    add.type = 'button';
+    add.className = 'sb-btn primary sb-empty-add';
+    add.textContent = '+ Add track';
+    add.addEventListener('click', () => addTrackFlow());
+    const demo = document.createElement('button');
+    demo.type = 'button';
+    demo.className = 'sb-btn';
+    demo.textContent = '▶ Hear a demo first';
+    demo.addEventListener('click', () => loadSong(DEMOS[0].build()));
+    emptyCard.append(title, line, add, demo);
+    document.body.append(emptyCard);
+  }
+  emptyCard.hidden = !show;
+  if (!addBtnEl) addBtnEl = document.querySelector('.sb-btn-add');
+  if (addBtnEl) addBtnEl.classList.toggle('sb-btn-add--pulse', show);
+}
+
 function renderAll() {
   const song = history.song;
   if (!song.segments.some((s) => s.id === activeSegId)) {
@@ -219,14 +173,23 @@ function renderAll() {
   const seg = song.segments.find((s) => s.id === activeSegId);
   grid.render(viewNow());
   rail.render({ song, activeSegmentId: activeSegId });
+  toggleEmptyState(seg);
   // toolbar tempo/repeat/measures all mirror the ACTIVE segment (v2 has no
   // song-level tempo)
   shell.toolbar.setTempo(seg ? seg.tempo : 120);
   if (seg) shell.toolbar.setSegment({ repeat: seg.repeat, loop: seg.loop, measures: seg.measures, swing: seg.swing });
   shell.toolbar.setKeyScale({ key: song.key, scale: song.scale });
-  shell.toolbar.setUndoRedo({ canUndo: history.canUndo, canRedo: history.canRedo });
-  undoBtn.title = history.canUndo ? `Undo: ${pastLabels[pastLabels.length - 1] || 'edit'}` : 'Undo: nothing';
-  redoBtn.title = history.canRedo ? `Redo: ${futureLabels[futureLabels.length - 1] || 'edit'}` : 'Redo: nothing';
+  shell.toolbar.setUndoRedo({
+    canUndo: history.canUndo,
+    canRedo: history.canRedo,
+    undoLabel: history.canUndo ? `Undo: ${pastLabels[pastLabels.length - 1] || 'edit'}` : 'Undo: nothing',
+    redoLabel: history.canRedo ? `Redo: ${futureLabels[futureLabels.length - 1] || 'edit'}` : 'Redo: nothing',
+  });
+  shell.toolbar.setSongTitle(history.song.title || 'Untitled');
+  // hint pill transitions: empty song / rec armed / otherwise silent
+  if (!(seg && seg.tracks.length)) shell.setHint('Press the dashed + in the top bar to start your first row.');
+  else if (rec.mode === 'pick') shell.setHint('Recording armed — play to start the take');
+  else shell.setHint('');
   grid.setZoom(zoom);
   if (autosaveArmed) scheduleAutosave();
 }
@@ -558,6 +521,9 @@ function handleRailIntent(it) {
       break;
     case 'remove':
       edit('Remove section', (s) => removeSegment(s, it.id));
+      break;
+    case 'add-track':
+      addTrackFlow();
       break;
     case 'rename':
       edit(`Rename section ${it.name}`, (s) => renameSegment(s, it.id, it.name));
@@ -929,18 +895,15 @@ tb.onHumanize(() => {
   shell.toast(n ? `Humanized velocities — ${n} notes` : 'Nothing to humanize yet', n ? 'info' : 'warn');
 });
 
-// Swing: per-ACTIVE-section 0..0.7 (model clamps), applied by the scheduler.
-tb.onSwing(() => {
-  const seg = history.song.segments.find((s) => s.id === activeSegId);
-  if (!seg) return;
-  shell.openSwingModal(seg.swing || 0, (v) => edit(`Swing ${segName(activeSegId)} ${v}`, (s) => {
-    const sg = s.segments.find((x) => x.id === activeSegId);
-    if (sg) sg.swing = v; // v2: like tempo, swing is per-section
-  }));
-});
+// Swing: drawer slider, per-ACTIVE-section 0..0.7 (model clamps).
+tb.onSwing((v) => edit(`Swing ${segName(activeSegId)} ${v}`, (s) => {
+  const sg = s.segments.find((x) => x.id === activeSegId);
+  if (sg) sg.swing = v; // v2: like tempo, swing is per-section
+}));
 tb.onUndo(undoStep);
 tb.onRedo(redoStep);
-tb.onAddTrack(() => {
+// Add-track flow: shared by the toolbar API and the rail's '+ Add track' row.
+function addTrackFlow() {
   const seg = history.song.segments.find((s) => s.id === activeSegId);
   if ((seg?.tracks.length ?? 0) >= MAX_TRACKS) {
     shell.toast(`Track limit reached (${MAX_TRACKS})`, 'warn');
@@ -955,45 +918,21 @@ tb.onAddTrack(() => {
       });
     },
   });
-});
+}
+tb.onAddTrack(addTrackFlow);
 tb.onPlayScope((scope) => { playScope = scope; });
-tb.onRepeat(() => {
+tb.onRepeat((repeat, loop) => {
   const seg = history.song.segments.find((s) => s.id === activeSegId);
   if (!seg) return;
-  shell.openRepeatModal({ repeat: seg.repeat, loop: seg.loop }, ({ repeat, loop }) => {
-    edit(loop ? `Loop ${segName(seg.id)}` : `Repeat ${segName(seg.id)}`, (s) => {
-      setSegmentRepeat(s, seg.id, repeat);
-      setSegmentLoop(s, seg.id, loop);
-    });
+  edit(loop ? `Loop ${segName(seg.id)}` : `Repeat ${segName(seg.id)}`, (s) => {
+    setSegmentRepeat(s, seg.id, repeat);
+    setSegmentLoop(s, seg.id, loop);
   });
 });
-tb.onMeasures(() => {
+tb.onMeasures((measures) => {
   const seg = history.song.segments.find((s) => s.id === activeSegId);
   if (!seg) return;
-  shell.openMeasuresModal(seg.measures, (measures) => {
-    edit(`Measures ${segName(seg.id)} ${measures}`, (s) => setSegmentMeasures(s, seg.id, measures));
-  });
-  // stepper [−] [input] [+]: steps by 1 inside the modal's 1..64 clamp and
-  // rides its existing 'change' apply path.
-  const input = document.body.querySelector(':scope > .sb-pal[role="dialog"] input[type="number"]');
-  if (input) {
-    input.setAttribute('title', 'how many bars in this section');
-    const step = (d) => {
-      input.value = String(Math.min(64, Math.max(1, (Math.round(Number(input.value)) || 1) + d)));
-      input.dispatchEvent(new Event('change'));
-    };
-    const mk = (txt, d, tip) => {
-      const b = document.createElement('button');
-      b.type = 'button';
-      b.className = 'sb-btn';
-      b.textContent = txt;
-      b.title = tip;
-      b.addEventListener('click', () => step(d));
-      return b;
-    };
-    input.before(mk('−', -1, 'fewer measures'));
-    input.after(mk('+', 1, 'more measures'));
-  }
+  edit(`Measures ${segName(seg.id)} ${measures}`, (s) => setSegmentMeasures(s, seg.id, measures));
 });
 tb.onExport(() => {
   const { bytes, warnings } = exportMidi(history.song);
@@ -1052,26 +991,21 @@ tb.onShare(async () => {
 // a share link replays the notes, not the mix). Contract: setReverbSend
 // 0..1 default 0; setCompressorEnabled default on.
 const fx = { reverb: 0, comp: true };
-tb.onFx(() => {
-  shell.openFxModal(fx, (patch) => {
-    if ('reverb' in patch) {
-      fx.reverb = patch.reverb;
-      engine.setReverbSend?.(patch.reverb);
-    }
-    if ('comp' in patch) {
-      fx.comp = patch.comp;
-      engine.setCompressorEnabled?.(patch.comp);
-    }
-  });
-  const dlg = document.body.querySelector(':scope > .sb-pal[role="dialog"]');
-  dlg?.querySelector('input[type="range"]')?.setAttribute('title', 'room echo — higher = bigger room');
-  dlg?.querySelector('input[type="checkbox"]')?.setAttribute('title', 'evens out loud and soft notes');
+tb.onFx((patch) => {
+  if ('reverb' in patch) {
+    fx.reverb = patch.reverb;
+    engine.setReverbSend?.(patch.reverb);
+  }
+  if ('comp' in patch) {
+    fx.comp = patch.comp;
+    engine.setCompressorEnabled?.(patch.comp);
+  }
 });
 tb.onImport(() => pickMidi());
 tb.onZoom((delta) => {
   zoom = Math.max(0, Math.min(2, zoom + delta));
   grid.setZoom(zoom);
-  updateZoomUI();
+  tb.setZoom(zoom);
 });
 tb.onHome(() => {
   if (transport.isPlaying) {
@@ -1080,11 +1014,12 @@ tb.onHome(() => {
     shell.toolbar.setPlaying(false);
     endPreview();
   }
+  saveAutosave(history.song); // home writes the autosave before the title screen
   palette.close();
   popover.close();
   shell.showTitle();
 });
-updateZoomUI();
+tb.setZoom(zoom);
 
 // ---------- MIDI import ----------
 function pickMidi() {
@@ -1123,7 +1058,7 @@ function pickMidi() {
 }
 
 // ---------- title screen ----------
-shell.titleButtons.onNew(() => loadSong(createSong()));
+shell.titleButtons.onNew(() => { saveAutosave(history.song); loadSong(createSong()); });
 shell.titleButtons.onContinue(() => {
   const song = deserializeSong(loadAutosave());
   if (!song) {
@@ -1137,22 +1072,40 @@ shell.titleButtons.onDemos(() => shell.demosPanel.open(
   () => (transport.isPlaying && songProvider !== editorSong ? previewDemoId : null),
 ));
 shell.titleButtons.onImport(() => pickMidi());
-shell.titleButtons.onSlot((action, n) => {
-  if (action === 'save') {
-    saveSlot(n, history.song);
-    shell.toast(`Saved to slot ${n}`, 'info');
-  } else if (action === 'load') {
-    const song = deserializeSong(loadSlot(n));
-    if (!song) {
-      shell.toast(`Slot ${n} is empty`, 'warn');
-      return;
-    }
-    loadSong(song);
-    shell.toast(`Loaded slot ${n}`, 'info');
-  } else if (action === 'delete') {
-    deleteSlot(n);
-    shell.toast(`Deleted slot ${n}`, 'info');
+// ---------- song library (♪ chip dropdown + manage modal) ----------
+function refreshSongs() {
+  tb.setSongs(listLibrary());
+  tb.setSongTitle(history.song.title || 'Untitled');
+}
+tb.onSaveSong(() => {
+  const { ok, dropped } = saveLibrarySong(history.song.title || 'Untitled', history.song);
+  if (ok) shell.toast('Song saved', 'info');
+  else shell.toast('Saving failed', 'error');
+  if (dropped && ok) shell.toast('Library full — oldest song dropped', 'warn');
+  refreshSongs();
+});
+tb.onNewSong(() => {
+  saveAutosave(history.song);
+  loadSong(createSong());
+  refreshSongs();
+});
+tb.onSelectSong((id) => {
+  saveAutosave(history.song);
+  const song = deserializeSong(loadLibrarySong(id));
+  if (!song) {
+    shell.toast('That song could not be loaded', 'error');
+    return;
   }
+  loadSong(song);
+  refreshSongs();
+});
+tb.onRenameSong((id, name) => {
+  if (!renameLibrarySong(id, name)) shell.toast('Rename failed', 'error');
+  refreshSongs();
+});
+tb.onDeleteSong((id) => {
+  deleteLibrarySong(id);
+  refreshSongs();
 });
 
 // ---------- keyboard ----------
@@ -1219,6 +1172,7 @@ function moveCursor(key) {
 // ---------- boot ----------
 shell.showTitle();
 renderAll();
+refreshSongs();
 autosaveArmed = true;
 
 // Share links: '#s=<base64url of deflate-raw(song JSON)>' loads the song,

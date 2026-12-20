@@ -7,15 +7,15 @@
 //     192 program-change (data[0]); channel = statusByte & 0x0F.
 //     Meta (statusByte as-is): 81 set-tempo (3 bytes: µs/quarter), 88 time-sig
 //     (num, log2(den), 24, 8).
-//   MIDIBuilder({format:1, timeDivision, initialTempo, name}) + setTempo /
-//     addTrack / noteOn / noteOff / programChange / addEvent → flush() →
-//     writeMIDI() : ArrayBuffer.
+// Export writes SMF with a local spec-strict writer (writeSMF below):
+// MIDIBuilder is NOT used — its output carried running status and a
+// duplicated tempo meta that strict external players reject.
 //   MIDI_DRUM_CHANNEL = 9.
 //
 // Pure module: no DOM/localStorage/AudioContext at scope; safe to import in Bun.
 
 import {
-  BasicMIDI, MIDIBuilder, MIDIMessageTypes, MIDI_DRUM_CHANNEL,
+  BasicMIDI, MIDIMessageTypes, MIDI_DRUM_CHANNEL,
 } from '../vendor/spessasynth/core/index.js';
 import {
   createSong, addTrack, setCell, insertSegment, updateTrack, setSegmentMeasures,
@@ -244,6 +244,46 @@ export async function importMidi(arrayBuffer, { snapToScale = false } = {}) {
   };
 }
 
+// ---------- local SMF writer (spec-strict) ----------
+
+const ascii = (s) => [...s].map((c) => c.charCodeAt(0));
+const be16 = (n) => [(n >> 8) & 0xff, n & 0xff];
+const be32 = (n) => [(n >> 24) & 0xff, (n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff];
+
+function varLen(n) {
+  const out = [n & 0x7f];
+  while ((n >>= 7) > 0) out.unshift((n & 0x7f) | 0x80);
+  return out;
+}
+
+const meta = (type, data) => [0xff, type, ...varLen(data.length), ...data];
+const textMeta = (type, text) => meta(type, [...new TextEncoder().encode(text)]);
+
+// tracks: [{events: [{tick, bytes}]}] → format-1 SMF at TPQ, exact chunk
+// lengths, explicit status bytes, FF 2F 00 terminator as each track's last event.
+function writeSMF(tracks) {
+  const chunks = [];
+  for (const track of tracks) {
+    const sorted = track.events
+      .map((e, i) => ({ ...e, i }))
+      .sort((a, b) => a.tick - b.tick || a.i - b.i); // stable: tick, then insertion order
+    const body = [];
+    let last = 0;
+    for (const e of sorted) {
+      body.push(...varLen(Math.max(0, e.tick - last)), ...e.bytes);
+      last = e.tick;
+    }
+    body.push(0x00, 0xff, 0x2f, 0x00); // end of track — always last
+    chunks.push(...ascii('MTrk'), ...be32(body.length));
+    for (let i = 0; i < body.length; i += 1) chunks.push(body[i]);
+  }
+  const header = [...ascii('MThd'), ...be32(6), ...be16(1), ...be16(tracks.length), ...be16(TPQ)];
+  const out = new Uint8Array(header.length + chunks.length);
+  out.set(header, 0);
+  out.set(chunks, header.length);
+  return out;
+}
+
 // ---------- export ----------
 
 export function exportMidi(song) {
@@ -263,43 +303,59 @@ export function exportMidi(song) {
     }
   }
 
-  const builder = new MIDIBuilder({
-    format: 1, timeDivision: TPQ, initialTempo: tempo, name: song.title || 'SoundBlocks',
-  });
-  builder.setTempo(0, tempo);
-  builder.addEvent(0, 0, MIDIMessageTypes.timeSignature, [4, 2, 24, 8]);
+  // Conductor track: name + ONE tempo + ONE time signature at tick 0.
+  const title = song.title || 'SoundBlocks';
+  const usPerQuarter = Math.round(60000000 / tempo);
+  const tracks = [{
+    name: title,
+    events: [
+      { tick: 0, bytes: textMeta(3, title) },
+      { tick: 0, bytes: meta(0x51, [(usPerQuarter >> 16) & 0xff, (usPerQuarter >> 8) & 0xff, usPerQuarter & 0xff]) },
+      { tick: 0, bytes: meta(0x58, [4, 2, 24, 8]) }, // 4/4
+    ],
+  }];
+  const addEvent = (trackNo, tick, bytes) => { tracks[trackNo].events.push({ tick, bytes }); };
+  const addTrack = (name) => {
+    tracks.push({ name, events: [{ tick: 0, bytes: textMeta(3, name) }] });
+    return tracks.length - 1;
+  };
 
-  // Channel map: first-seen melodic (track identity → export channel),
-  // then the first drum track. A track's program change rides at every
-  // section start (SMF has no per-section state, so section sounds differ).
+  // Channel map keyed by SLOT, not object identity: every section's track at
+  // index i shares one melodic export channel (program changes ride at each
+  // section start, so section sounds differ); all drums share the GM channel.
   const channelOf = new Map();
   const nameOf = new Map(); // channel → first-seen track name (rides in meta 3)
+  const droppedSlots = new Set();
   let melodicCount = 0;
   let skipped = 0;
-  for (const seg of song.segments) {
-    for (const t of seg.tracks) {
-      if (channelOf.has(t)) continue;
-      if (t.sound.kind === 'drum') { channelOf.set(t, MIDI_DRUM_CHANNEL); continue; }
-      if (melodicCount >= MAX_MELODIC_EXPORT) { skipped += 1; continue; }
+  song.segments.forEach((seg) => {
+    seg.tracks.forEach((t, ti) => {
+      const slot = t.sound.kind === 'drum' ? 'drum' : `m:${ti}`;
+      if (channelOf.has(slot)) return;
+      if (slot === 'drum') { channelOf.set(slot, MIDI_DRUM_CHANNEL); return; }
+      if (melodicCount >= MAX_MELODIC_EXPORT) {
+        if (!droppedSlots.has(slot)) { droppedSlots.add(slot); skipped += 1; }
+        return;
+      }
       const ch = melodicCount < 9 ? melodicCount : melodicCount + 1; // skip GM drums
-      channelOf.set(t, ch);
+      channelOf.set(slot, ch);
       nameOf.set(ch, t.name || 'Track');
       melodicCount += 1;
-    }
-  }
+    });
+  });
   if (skipped > 0) warnings.push(`Skipped ${skipped} melodic tracks (limit ${MAX_MELODIC_EXPORT})`);
 
   const melodicChans = [...channelOf.values()].filter((c) => c !== MIDI_DRUM_CHANNEL).sort((a, b) => a - b);
   const hasDrums = [...channelOf.values()].includes(MIDI_DRUM_CHANNEL);
   const trackNoOf = new Map();
-  melodicChans.forEach((ch, i) => { trackNoOf.set(ch, i + 1); builder.addTrack(nameOf.get(ch) || 'Track'); });
-  if (hasDrums) { trackNoOf.set(MIDI_DRUM_CHANNEL, melodicChans.length + 1); builder.addTrack('Drums'); }
+  melodicChans.forEach((ch, i) => { trackNoOf.set(ch, i + 1); addTrack(nameOf.get(ch) || 'Track'); });
+  if (hasDrums) { trackNoOf.set(MIDI_DRUM_CHANNEL, melodicChans.length + 1); addTrack('Drums'); }
 
   const sent = new Set(); // "channel:program|bank" — program/bank sent once per value
   for (const { seg, startStep } of passes) {
     const tick = startStep * EIGHTH;
-    for (const t of seg.tracks) {
-      const ch = channelOf.get(t);
+    for (const [ti, t] of seg.tracks.entries()) {
+      const ch = channelOf.get(t.sound.kind === 'drum' ? 'drum' : `m:${ti}`);
       if (ch === undefined) continue;
       const trackNo = trackNoOf.get(ch);
       if (t.sound.kind !== 'drum') {
@@ -307,14 +363,14 @@ export function exportMidi(song) {
         const bankKey = `${ch}:${bank ? `${bank.msb},${bank.lsb}` : ''}`;
         if (bank && !sent.has(bankKey)) {
           sent.add(bankKey);
-          builder.addEvent(tick, trackNo, MIDIMessageTypes.controllerChange | ch, [0, bank.msb]);
-          builder.addEvent(tick, trackNo, MIDIMessageTypes.controllerChange | ch, [32, bank.lsb]);
+          addEvent(trackNo, tick, [0xb0 | ch, 0, bank.msb]);
+          addEvent(trackNo, tick, [0xb0 | ch, 32, bank.lsb]);
         }
         const program = clamp(Math.round(t.sound.program) || 0, 0, 127);
         const progKey = `${ch}:${program}`;
         if (!sent.has(progKey)) {
           sent.add(progKey);
-          builder.programChange(tick, trackNo, ch, program);
+          addEvent(trackNo, tick, [0xc0 | ch, program]);
         }
       }
       // Tie-aware: a run of tie cells after an anchor exports as ONE note —
@@ -326,14 +382,13 @@ export function exportMidi(song) {
         let len = 1;
         while (clip[step + len]?.extend === 2) len += 1;
         const on = tick + step * EIGHTH;
-        builder.noteOn(on, trackNo, ch, cell.pitch, clamp(Math.round(cell.velocity), 1, 127));
-        builder.noteOff(on + len * EIGHTH, trackNo, ch, cell.pitch);
+        addEvent(trackNo, on, [0x90 | ch, cell.pitch, clamp(Math.round(cell.velocity), 1, 127)]);
+        addEvent(trackNo, on + len * EIGHTH, [0x80 | ch, cell.pitch, 64]);
       }
     }
   }
 
-  builder.flush();
-  return { bytes: new Uint8Array(builder.writeMIDI()), warnings };
+  return { bytes: writeSMF(tracks), warnings };
 }
 
 export function downloadMidi(bytes, filename) {

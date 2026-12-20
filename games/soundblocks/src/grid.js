@@ -467,6 +467,8 @@ export function createGrid({ container, onIntent }) {
     for (const track of seg.tracks) {
       const row = document.createElement('div');
       row.className = 'sb-row';
+      // per-row note-pill color (grid.css codes against this)
+      row.style.setProperty('--sb-track-color', track.color);
 
       const h = document.createElement('div');
       h.className = 'sb-rowhead';
@@ -621,10 +623,10 @@ export function createGrid({ container, onIntent }) {
         el.classList.toggle('drum', !melodic && lit);
         // ramp window: consumed cells render shaded by ramp level (opacity
         // over the track hue) instead of the pitch shade
+        // lit cells get their track-colored pill from CSS (.sb-cell.lit uses
+        // --sb-track-color); only ramp-consumed cells keep an inline shade
         const lvl = rampLevelAt(clip, i);
-        el.style.background = lvl != null
-          ? rampShade(track, lvl)
-          : lit ? pitchShade(track, cell.pitch) : '';
+        el.style.background = lvl != null ? rampShade(track, lvl) : '';
         el.classList.toggle('consumed', lvl != null);
         // extend markers: ⊘ break (own note, runs stop) · ⌒ tie (held, no trigger)
         const ext = cell && (cell.extend === 1 || cell.extend === 2) ? cell.extend : 0;
