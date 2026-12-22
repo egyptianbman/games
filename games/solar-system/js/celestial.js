@@ -2,7 +2,7 @@
 // comet tails, orbit lines (ARCHITECTURE.md §celestial). Recipes from docs/research/threejs.md.
 import * as THREE from 'three';
 import { surfaceTexture, ringsTexture } from './procedural.js';
-import { helioUnits } from './data/scale.js';
+import { helioUnits, exagRatio, bodyRadiusAt, SCALE_STATE } from './data/scale.js';
 import { BODY_TEXTURES, EARTH_NORMAL_URL, EARTH_CLOUDS_URL,
          loadBodyTexture, loadNormalTexture, loadCloudTexture } from './textures.js';
 
@@ -132,7 +132,7 @@ function makeGlowSprite(radius) {
 // Saturn's rings — RingGeometry with radial UV remap so ringsTexture bands run
 // inner→outer (§8). Lives in the caller's tilted frame, laid flat via rotation.x.
 function makeRings(radius, palette) {
-  const inner = radius * 1.24, outer = radius * 2.27;
+  const inner = radius * 1.11, outer = radius * 2.27;
   const geo = new THREE.RingGeometry(inner, outer, 128, 1);
   const pos = geo.attributes.position, uv = geo.attributes.uv;
   const v = new THREE.Vector3();
@@ -167,6 +167,16 @@ export function createBodyMesh(body) {
   tiltGroup.add(spinGroup);
   group.add(tiltGroup);
   group.userData.spinFrame = spinGroup; // landing parents the camera here so the surface stays still beneath it
+  group.userData.tiltGroup = tiltGroup;
+  group.userData.buildRadius = r; // geometry radius baked at creation (applyBodyScale rescales)
+  // Invisible pick proxy (radius 1; main.js floors its scale to a screen-space
+  // minimum each frame). three.js Raycaster intersects invisible objects, so
+  // true-scale bodies stay clickable.
+  const pickProxy = new THREE.Mesh(new THREE.SphereGeometry(1, 8, 6), new THREE.MeshBasicMaterial());
+  pickProxy.visible = false;
+  pickProxy.userData.isPickProxy = true;
+  group.add(pickProxy);
+  group.userData.pickProxy = pickProxy;
 
   const period = SPIN_PERIOD_DAYS[body.id];
   if (period) {
@@ -189,8 +199,8 @@ export function createBodyMesh(body) {
     );
     upgradeMap(core, BODY_TEXTURES[body.id]); // real photosphere granulation when online
     spinGroup.add(core);
-    group.add(makeGlowShell(r, 0xffaa33, 2.5, 0.75)); // corona rim
-    group.add(makeGlowSprite(r));                     // distance-independent glow
+    tiltGroup.add(makeGlowShell(r, 0xffaa33, 2.5, 0.75)); // corona rim
+    tiltGroup.add(makeGlowSprite(r));                     // distance-independent glow
     return group;
   }
 
@@ -250,15 +260,26 @@ export function createBodyMesh(body) {
   if (body.id === 'saturn') tiltGroup.add(makeRings(r, body.palette));
 
   if (body.palette?.atmo) {
-    group.add(makeGlowShell(r, body.palette.atmo));
+    tiltGroup.add(makeGlowShell(r, body.palette.atmo));
   }
   return group;
 }
 
+// Rescale a body's visual mesh (tiltGroup and everything inside it) to radius r.
+// Render-only: physics displayRadius is untouched.
+export function applyBodyVisualScale(body, r) {
+  const g = body.group;
+  if (!g) return;
+  g.userData.tiltGroup.scale.setScalar(r / g.userData.buildRadius);
+}
+
+// Rescale a body's visual mesh to its current displayRadius. Called by main.js applyExaggeration.
+export function applyBodyScale(body) { applyBodyVisualScale(body, body.displayRadius); }
+
 // ---------- createAsteroidBelt -------------------------------------------------
 
 export function createAsteroidBelt(count = 2500) {
-  const inner = helioUnits(2.1), outer = helioUnits(3.3);
+  const inner = helioUnits(2.2), outer = helioUnits(3.2);
   const rockR = 0.3;
 
   // Lumpy dodecahedron silhouette. Jitter is position-hashed so duplicated
@@ -304,6 +325,7 @@ export function createAsteroidBelt(count = 2500) {
   group.add(belt);
   group.userData.spin = (2 * Math.PI) / 1600; // radians per sim-day (matches main.js drift)
   group.userData.belt = belt;
+  belt.userData.setRockScale = (k) => belt.geometry.scale(k, k, k); // main.js rescales rocks by k(s)
   return group;
 }
 
@@ -331,7 +353,7 @@ function makeSoftDotTexture() {
 }
 
 export function createCometTail(body, count = 450) {
-  const maxLen = 20; // game units at full activity (< Jupiter's 28u diameter)
+  let maxLen = 20; // game units at full activity; setExaggeration rescales with the nucleus size
 
   const pos = new Float32Array(count * 3);
   const geo = new THREE.BufferGeometry();
@@ -390,6 +412,11 @@ export function createCometTail(body, count = 450) {
 
   points.userData.body = body;
   points.userData.source = null; // createAllBodies sets () => comet world position
+  // main.js calls this when the exaggeration slider moves: tail length scales
+  // with sqrt of the nucleus's radius factor vs its baked build size.
+  points.userData.setExaggeration = () => {
+    maxLen = 20 * Math.sqrt(Math.pow(exagRatio(body), SCALE_STATE.s - 1));
+  };
   // main.js calls this each frame with the Sun's world position.
   points.userData.aimAtSun = (sunPos) => {
     const c = points.userData.source
@@ -404,16 +431,11 @@ export function createCometTail(body, count = 450) {
 
 // ---------- createOrbitLine ----------------------------------------------------
 
-export function createOrbitLine(body) {
-  const el = body.orbit;
-  if (!el) return null;
-  const isMoon = body.type === 'moon';
-  const N = isMoon ? 128 : 256;
+function linePositions(el, N) {
   const { a, e } = el;
   const inc = el.iDeg * DEG, node = el.nodeDeg * DEG, peri = el.periDeg * DEG;
   const ci = Math.cos(inc), si = Math.sin(inc);
   const cO = Math.cos(node), sO = Math.sin(node);
-
   // Local copy of the conic formula (orbits.md §1) with the same
   // Ω/i/ω rotation and the ecliptic→three.js (x, z, -y) swap, so the line
   // matches what orbits.js propagate() draws the body along.
@@ -427,8 +449,20 @@ export function createOrbitLine(body) {
     pts[k * 3 + 1] = r * (su * si);
     pts[k * 3 + 2] = -r * (sO * cu + cO * su * ci);
   }
+  return pts;
+}
+
+export function createOrbitLine(body) {
+  const el = body.orbit;
+  if (!el) return null;
+  const isMoon = body.type === 'moon';
+  // chord sagitta of the polyline scales with r·(2π/N)²: at Pluto's 3764u radius
+  // 2048 segments cut 0.005u ≈ 8 Pluto radii inside the true ellipse — visible gap
+  // up close. N from a 2%-of-true-radius sagitta budget, capped for sanity.
+  const N = isMoon ? 512
+    : Math.min(65536, Math.max(2048, Math.ceil(5 * Math.PI * Math.sqrt(el.a / Math.max(bodyRadiusAt(body, 0), 1e-6)))));
   const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.BufferAttribute(pts, 3));
+  geo.setAttribute('position', new THREE.BufferAttribute(linePositions(el, N), 3));
   const mat = new THREE.LineBasicMaterial({
     color: isMoon ? 0x4a5680 : 0x5a6db0, // brightened for system-scale visibility
     transparent: true,
@@ -440,7 +474,18 @@ export function createOrbitLine(body) {
   line.userData.body = body;
   line.userData.isMoon = isMoon;
   line.userData.parentId = body.parent ?? null;
+  line.userData.N = N;
   return line;
+}
+
+// Rebuild one orbit line's geometry from the body's current orbit fields
+// (moon orbit.a moves with the exaggeration slider; planet lines are static).
+export function applyOrbitLine(body) {
+  const line = body.orbitLine;
+  if (!line || !body.orbit) return;
+  line.geometry.dispose();
+  line.geometry.setAttribute('position', new THREE.BufferAttribute(linePositions(body.orbit, line.userData.N), 3));
+  line.geometry.boundingSphere = null; // recompute for frustum culling
 }
 
 // ---------- createAllBodies ----------------------------------------------------
@@ -471,6 +516,7 @@ export function createAllBodies(bodies, BODY_MAP) {
   for (const body of bodies) {
     const group = createBodyMesh(body);
     groups.set(body.id, group);
+    body.group = group; // applyBodyScale handle
 
     if (body.kind === 'comet') {
       const tail = createCometTail(body);
@@ -496,6 +542,7 @@ export function createAllBodies(bodies, BODY_MAP) {
     if (line) {
       if (line.userData.isMoon) moonLines.push(line);
       orbitLines.add(line);
+      body.orbitLine = line; // applyOrbitLine rebuild target
     }
   }
 

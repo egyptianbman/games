@@ -111,7 +111,7 @@ function milkyWayTexture(W = 1024, H = 512) {
       const bl = 255 * (0.84 - 0.24 * coreMix + 0.08 * (1 - coreMix));
       const i4 = (py * W + px) * 4;
       data[i4] = r; data[i4 + 1] = g; data[i4 + 2] = bl;
-      data[i4 + 3] = Math.min(255, inten * 80); // subdued: additive glow, max α≈0.31
+      data[i4 + 3] = Math.min(255, inten * 12); // subdued: additive glow, max α≈0.05 — keep well below the Sun
     }
   }
   ctx.putImageData(img, 0, 0);
@@ -158,10 +158,11 @@ export function createStarfield() {
 
 /**
  * setupLighting(scene) → THREE.PointLight (the Sun's light, at the origin).
- * decay=2 (physically correct, docs/research/threejs.md §7); intensity tuned
- * to the compressed game scale — Earth sits ~102 game units out, so 2.2e4
- * yields ~2.1 irradiance there (ACES tone-mapped to a well-exposed surface)
- * while Neptune (~470u) stays dim but visible thanks to the faint ambient.
+ * At true scale Earth sits 80 game units out and Neptune ~2406u. decay=1.0
+ * (linear falloff) is a DELIBERATE gameplay choice, not physical (docs/research/
+ * threejs.md §7 prefers decay=2): intensity 570 gives Earth ≈ 2.5 irradiance
+ * (ACES tone-mapped to a well-exposed surface) while Neptune (~0.23) stays dim
+ * but visible thanks to the faint ambient.
  */
 export function setupLighting(scene) {
   const sunLight = new THREE.PointLight(0xfff2e0, 570, 0, 1.0); // linear falloff: Earth ≈ 2.5, Neptune ≈ 0.23

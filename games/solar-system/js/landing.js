@@ -21,11 +21,11 @@
 
 import * as THREE from 'three';
 
-const EYE_HEIGHT = 1.7;         // base camera height above surface; touchdown also adds 0.7×r
+const FILL_FACTOR = 2.2;       // stand-off = 2.2× displayRadius: body fills the view without clipping (user's per-body ideals all land on this ratio)
 const APPROACH_TIME = 2.5;      // seconds for the eased descent
+const RETREAT_TIME = 1.2;      // seconds for the eased takeoff retreat
 
 const HOVER_FACTOR = 2.5;       // hover/flyby station = 2.5× displayRadius
-const TAKEOFF_IMPULSE = 30;     // u/s radial kick on take-off — clears the collision margin
 
 export function createLanding(camera, controls, scene) {
   let state = 'flight';
@@ -35,6 +35,9 @@ export function createLanding(camera, controls, scene) {
 
   let targetBody = null;
   let targetGroup = null;
+  let touchDist = 0;              // touchdown radius from center, set at capture
+  let tRet = 0, fromDist = 0, toDist = 0;   // eased retreat progress/radii
+  const _rd = new THREE.Vector3();          // fixed world retreat normal
   let t = 0;
   let duration = APPROACH_TIME;
 
@@ -60,20 +63,22 @@ export function createLanding(camera, controls, scene) {
     fromPos.copy(camera.position);
     fromQuat.copy(camera.quaternion);
 
-    // approach direction: body → camera, fixed at capture so we descend onto
-    // the hemisphere the camera is on (the body's spin carries the anchor).
-    _v2.subVectors(camera.position, wp);
+    // approach direction: body → sun, fixed at capture, so touchdown is on the
+    // day side (night-side landings render black under the linear sun falloff;
+    // the sun sits at the origin)
+    _v2.copy(wp).negate();
     if (_v2.lengthSq() < 1e-8) _v2.set(0, 1, 0);
     _v2.normalize();
     group.getWorldQuaternion(_q1).invert();
     approachLocal.copy(_v2).applyQuaternion(_q1).normalize();
 
     const dr = body.displayRadius;
-    touchLocal.copy(approachLocal).multiplyScalar(EYE_HEIGHT + dr * 1.7);
+    touchDist = dr * FILL_FACTOR;
+    touchLocal.copy(approachLocal).multiplyScalar(touchDist);
 
     // long-range landings glide in gently (L works from ANY distance now)
     const startDist = camera.position.distanceTo(wp);
-    duration = startDist > dr * 8 ? Math.min(10, startDist / 40) : APPROACH_TIME;
+    duration = startDist > dr * 8 ? Math.min(10, Math.max(2.5, startDist / (dr * 4))) : APPROACH_TIME;
 
     t = 0;
     state = 'approach';
@@ -132,20 +137,16 @@ export function createLanding(camera, controls, scene) {
       if (state !== 'landed') return;
       // preserve world transform across the reparent
       scene.attach(camera);
-      // impulse along the local surface normal, scaled so the damped travel
-      // (impulse/damping ≈ impulse units) clears the body's capture radius ×2
-      landedGroup.getWorldQuaternion(_q1);
-      _v1.copy(approachLocal).applyQuaternion(_q1);          // world normal
-      const kick = Math.max(TAKEOFF_IMPULSE, 2 * Math.max(4 * landedBody.displayRadius, 12));
-      controls.velocity.copy(_v1).multiplyScalar(kick);
-
-      state = 'flight';
+      // eased body-frame retreat to 2× the landing standoff (double screen-fill);
+      // the old 30 u/s impulse bounced the ship millions of km at these scales
+      targetGroup.getWorldQuaternion(_q1);
+      _rd.copy(approachLocal).applyQuaternion(_q1);       // fixed world normal
+      fromDist = touchDist;
+      toDist = touchDist * 2;
+      tRet = 0;
+      state = 'takeoff';
       landedBody = null;
       landedGroup = null;
-      targetBody = null;
-      targetGroup = null;
-
-      controls.setEnabled(true);
     },
 
     update(dt, bodies) {
@@ -186,8 +187,27 @@ export function createLanding(camera, controls, scene) {
         return;
       }
 
+      if (state === 'takeoff') {
+        controls.setEnabled(false);
+        tRet = Math.min(1, tRet + dt / RETREAT_TIME);
+        const k = tRet * tRet * (3 - 2 * tRet);           // smoothstep
+        targetGroup.updateWorldMatrix(true, false);
+        targetGroup.getWorldPosition(_v1);
+        camera.position.copy(_v1).addScaledVector(_rd, fromDist + (toDist - fromDist) * k);
+        if (tRet >= 1) {
+          state = 'flight';
+          targetBody = null;
+          targetGroup = null;
+          controls.setEnabled(true);
+        }
+        return;
+      }
+
       // ---- flight: hover/flyby station-keeping (comets & asteroids) ----
       // Surface landing is manual only (L key) — no auto-capture (user rule).
+      // autopilot (or any camera owner) disables controls: it owns the camera —
+      // station-keeping here would fight it (equilibrium trap near flyby bodies)
+      if (!controls.enabled) return;
       for (const { body, group } of bodies) {
         if (body.landing === 'surface') continue;
         group.updateWorldMatrix(true, false);

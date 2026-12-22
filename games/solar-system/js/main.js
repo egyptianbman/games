@@ -10,7 +10,8 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 
 import { BODIES, BODY_MAP } from './data/bodies.js';
 import { SIM, bodyPosition } from './orbits.js';
-import { createAllBodies } from './celestial.js';
+import { createAllBodies, applyBodyScale, applyBodyVisualScale, applyOrbitLine } from './celestial.js';
+import { SCALE_STATE, AU, bodyRadiusAt, moonOrbitAt, exagRatio, collisionMarginAt, visFloorUnits } from './data/scale.js';
 import { createStarfield, setupLighting } from './environment.js';
 import { createControls } from './controls.js';
 import { createAutopilot } from './autopilot.js';
@@ -23,7 +24,7 @@ import { buildProbes, updateProbes, probePosition, PROBE_MAP } from './probes.js
 
 
 // ---------- renderer / scene / camera ----------
-const renderer = new THREE.WebGLRenderer({ antialias: true });
+const renderer = new THREE.WebGLRenderer({ antialias: true, logarithmicDepthBuffer: true });
 renderer.setSize(innerWidth, innerHeight);
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -51,6 +52,23 @@ const getPositionFn = (ref) => {
   return g ? g.position : null;
 };
 const bodiesList = BODIES.map((body) => ({ body, group: groups.get(body.id) }));
+
+// ---------- scale exaggeration ----------
+// s ∈ [0,1]: 0 = TRUE SCALE, 1 = MAX_EXAG up-scale (geometric, js/data/scale.js).
+function applyExaggeration(s) {
+  SCALE_STATE.s = s;
+  for (const b of BODIES) {
+    b.displayRadius = bodyRadiusAt(b, s);
+    if (b.type === 'moon') b.orbit.a = moonOrbitAt(b.orbit.km, bodyRadiusAt(BODY_MAP[b.parent], s), b.orbit.ringed, s);
+    applyBodyScale(b);
+    applyOrbitLine(b);
+  }
+  // representative asteroid (Vesta) drives belt rock size
+  const k = Math.pow(exagRatio(BODY_MAP.vesta), s - 1);
+  extras.belt?.userData.setRockScale?.(k);
+  for (const tail of extras.tails.values()) tail.userData.setExaggeration?.();
+}
+applyExaggeration(0);
 
 // ---------- deep-space probes ----------
 // Real probes (Voyagers, Pioneers, New Horizons, JWST) on approximate linear
@@ -116,9 +134,19 @@ initHUD(document.getElementById('hud'), {
     else autopilot.goTo(probe, getProbePos);
   },
   onAssistToggle() {
+    // AUTOPILOT mode + a selected target + idle = engage the transfer;
+    // otherwise the pill flips mode (RINGRUN) as before
+    if (assistMode === 'AUTOPILOT' && autopilot.targetId && !autopilot.active) {
+      const b = BODY_MAP[autopilot.targetId] || PROBE_MAP[autopilot.targetId];
+      if (b) { autopilot.goTo(b); return; }
+    }
     assistMode = assistMode === 'AUTOPILOT' ? 'RINGRUN' : 'AUTOPILOT';
     abortRingRun();
     hideRingRunResult();
+    if (assistMode === 'AUTOPILOT' && autopilot.targetId && !autopilot.active) {
+      const b = BODY_MAP[autopilot.targetId] || PROBE_MAP[autopilot.targetId];
+      if (b) autopilot.goTo(b);   // re-engaging after a ring-run detour
+    }
   },
   onTimeScale(v) { SIM.setTimeScale(v); },
   onTakeOff() {
@@ -127,6 +155,7 @@ initHUD(document.getElementById('hud'), {
   onThrust(on) { controls.virtual.thrust = on ? 1 : 0; },
   onBrake(on) { controls.virtual.brake = !!on; },
   onLandOrTakeOff() { landOrTakeOff(); },
+  onExaggeration: applyExaggeration,
 });
 
 
@@ -186,7 +215,8 @@ function pickBodyAt(ndcX, ndcY) {
     if (o?.userData.body) { showInfoCard(o.userData.body.id); return; }
   }
 }
-renderer.domElement.addEventListener('click', () => {
+renderer.domElement.addEventListener('click', (e) => {
+  if (e.button !== 0) return;   // right/middle must not pick — some browsers fire click for those
   if (!document.pointerLockElement || landing.state === 'approach') return;
   pickBodyAt(0, 0);
 });
@@ -200,13 +230,13 @@ controls.onTap = (x, y) => {
 };
 
 // ---------- post-processing ----------
-const composer = new EffectComposer(renderer);
+const composer = new EffectComposer(renderer, new THREE.WebGLRenderTarget(innerWidth, innerHeight, { samples: 4 })); // MSAA: 1px orbit lines shimmered otherwise
 composer.addPass(new RenderPass(scene, camera));
 composer.addPass(new UnrealBloomPass(
   new THREE.Vector2(innerWidth, innerHeight),
-  0.6,  // strength
-  0.4,  // radius
-  0.85, // threshold — only the Sun/glows bloom
+  0.25, // strength — tightened again so Sun-adjacent hull glare stays contained
+  0.2,  // radius
+  8, // threshold — only true HDR emitters (Sun disc/core) bloom, not lit hulls
 ));
 composer.addPass(new OutputPass()); // must be last
 
@@ -214,6 +244,7 @@ composer.addPass(new OutputPass()); // must be last
 const clock = new THREE.Clock();
 const SUN_POS = new THREE.Vector3(0, 0, 0);
 const _camWorld = new THREE.Vector3();
+const _shipW = new THREE.Vector3();
 const _fwdV = new THREE.Vector3();
 const _vBod = new THREE.Vector3(), _vCol = new THREE.Vector3();
 let lastState = 'flight';
@@ -250,9 +281,12 @@ function frame() {
   for (const g of groups.values()) g.userData.updateClouds?.(dt);
 
   // flight
-  controls.update(dt);
-  if (autopilot.active) autopilot.update(dt);
-  landing.update(dt, bodiesList);
+  // clamp sim dt: a throttled tab delivers multi-second frames; integrating cruise
+  // thrust or station easing with that dt teleports the camera a frame at a time
+  const sdt = Math.min(dt, 0.05);
+  controls.update(sdt);
+  if (autopilot.active) autopilot.update(sdt);
+  landing.update(sdt, bodiesList);
   if (ringRunner.active) {
     camera.getWorldPosition(_camWorld);
     ringRunner.update(dt, _camWorld);
@@ -269,7 +303,7 @@ function frame() {
       group.getWorldPosition(_vBod);
       _vCol.subVectors(_camWorld, _vBod);
       const d = _vCol.length();
-      const minD = Math.max(body.displayRadius, 0.3) + 1.5;
+      const minD = collisionMarginAt(body, SCALE_STATE.s);
       if (d < minD && d > 1e-6) {
         _vCol.divideScalar(d);                             // outward normal
         camera.position.addScaledVector(_vCol, minD - d); // push out
@@ -286,14 +320,24 @@ function frame() {
     const d = _camWorld.distanceTo(group.position);
     if (d < bestD) { bestD = d; nearestId = body.id; }
     const marker = extras.markers?.get(body.id);
+    const proxy = group.userData.pickProxy;
+    if (proxy) proxy.scale.setScalar(Math.max(body.displayRadius, d * 0.004)); // screen-space pick floor
+    applyBodyVisualScale(body, Math.max(body.displayRadius, visFloorUnits(d)));
     if (marker) marker.visible = d > body.displayRadius * 30 && landing.state !== 'landed';
   }
+  // adaptive near plane: follows the nearest body AND the hull — at true scale the hull
+  // sits milli-units from the camera (a body-distance-only near would clip it away), and
+  // a fixed 0.05 would clip bodies the autopilot parks hundredths of a unit from
+  ship.rig.getWorldPosition(_shipW);
+  const _near = Math.min(0.05, Math.max(1e-5, Math.min(bestD, _camWorld.distanceTo(_shipW)) * 0.001));
+  if (camera.near !== _near) { camera.near = _near; camera.updateProjectionMatrix(); }
 
   // ship visuals (hidden when landed — camera is anchored to the surface).
   // cockpit: live telemetry for the instrument screens (ship.js renders them).
   ship.rig.visible = landing.state !== 'landed';
+
   const camDistU = _camWorld.length();                    // sun sits at the origin
-  const sunAU = Math.max(0, (camDistU - 100) / 80);       // inverse of helioUnits(au)
+  const sunAU = camDistU / AU;                            // inverse of helioUnits(au)
   camera.getWorldDirection(_fwdV);
   ship.update(dt, {
     speed: controls.velocity.length(),
@@ -321,10 +365,16 @@ function frame() {
   const mode = landing.state === 'landed' ? 'LANDED'
     : landing.state === 'approach' ? 'APPROACH'
     : autopilot.active ? 'AUTOPILOT' : 'FLIGHT';
+  const tgtId = autopilot.targetId ?? ringTargetId ?? nearestId;
+  const tgtG = groups.get(tgtId);
+  const tgtD = tgtG ? _camWorld.distanceTo(tgtG.position) : bestD;
+  const spd = controls.velocity.length();
+  const eta = autopilot.active && spd > 1e-6 ? tgtD / spd : null;
 
   updateHUD({
     speed: controls.velocity.length(),
-    targetId: autopilot.targetId ?? ringTargetId ?? nearestId,
+    targetId: tgtId,
+    nearestDist: tgtD, eta,
     mode,
     timeScale: SIM.timeScale,
     position: camera.position,
@@ -340,3 +390,6 @@ function frame() {
   }
 }
 frame();
+
+// debug hook: scene introspection — smoke/E2E verification drives this
+window.__sv = { THREE, scene, camera, groups, BODIES, BODY_MAP, landing, composer, autopilot, controls };

@@ -6,6 +6,7 @@
 // side consoles, overhead switch panel, warm cabin fill, zero roll.
 
 import * as THREE from 'three';
+import { shipScale, SCALE_STATE } from './data/scale.js';
 const MODES = ['chase', 'close', 'cockpit'];
 const PRESETS = {
   chase:   { pos: new THREE.Vector3(0, -0.7, -3.7), scale: 1.0 },
@@ -37,9 +38,11 @@ export function createShip(camera) {
   const ship = new THREE.Group(); // inner: bob + bank, without touching mode transitions
   rig.add(ship);
 
-  const hullMat = new THREE.MeshStandardMaterial({ color: 0xb8c2cc, metalness: 0.7, roughness: 0.35 });
-  const darkMat = new THREE.MeshStandardMaterial({ color: 0x3a4250, metalness: 0.6, roughness: 0.5 });
-  const accentMat = new THREE.MeshStandardMaterial({ color: 0xd96f32, metalness: 0.5, roughness: 0.45 });
+  const hullMat = new THREE.MeshStandardMaterial({ color: 0xc9d2da, metalness: 0.1, roughness: 0.9 });
+  const darkMat = new THREE.MeshStandardMaterial({ color: 0x3a4250, metalness: 0.4, roughness: 0.6 });
+  const accentMat = new THREE.MeshStandardMaterial({ color: 0xd96f32, metalness: 0.35, roughness: 0.55 });
+  const ventralMat = new THREE.MeshStandardMaterial({ color: 0x79828e, metalness: 0.45, roughness: 0.6 });
+  const winMat = new THREE.MeshBasicMaterial({ color: 0xffe2b8, toneMapped: false });
 
   // ---------- exterior (facing -Z) — slim, elongated, starship-flavored ----------
   const exterior = new THREE.Group();
@@ -90,6 +93,84 @@ export function createShip(camera) {
     const fin = new THREE.Mesh(new THREE.BoxGeometry(0.035, 0.2, 0.26), accentMat);
     fin.position.set(side * 0.66, 0.12, 0.78);
     exterior.add(fin);
+    // panel ribs, intake ring, warm side window strip
+    for (const z of [0.2, 0.45, 0.7]) {
+      const rib = new THREE.Mesh(new THREE.TorusGeometry(0.096, 0.006, 6, 14), darkMat);
+      rib.position.set(side * 0.66, 0, z);
+      exterior.add(rib);
+    }
+    const intake = new THREE.Mesh(new THREE.TorusGeometry(0.082, 0.016, 6, 14), darkMat);
+    intake.position.set(side * 0.66, 0, -0.01);
+    exterior.add(intake);
+    const strip = new THREE.Mesh(new THREE.BoxGeometry(0.008, 0.016, 0.55), winMat);
+    strip.position.set(side * 0.757, 0.015, 0.45);
+    exterior.add(strip);
+  }
+
+  // ---------- hull detail pass ----------
+  // panel-seam rings around the spine
+  for (const z of [-0.4, -0.05, 0.35, 0.7]) {
+    const seam = new THREE.Mesh(new THREE.TorusGeometry(0.112, 0.008, 6, 14), darkMat);
+    seam.position.set(0, 0, z);
+    exterior.add(seam);
+  }
+  // two-tone hull: darker ventral plank, dorsal ridge
+  const belly = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.03, 1.35), ventralMat);
+  belly.position.set(0, -0.098, 0.2);
+  exterior.add(belly);
+  const dorsalRidge = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.025, 1.25), hullMat);
+  dorsalRidge.position.set(0, 0.105, 0.2);
+  exterior.add(dorsalRidge);
+  // warm emissive window strips flanking the spine
+  for (const side of [1, -1]) {
+    const spineStrip = new THREE.Mesh(new THREE.BoxGeometry(0.006, 0.014, 0.95), winMat);
+    spineStrip.position.set(side * 0.106, 0.012, 0.2);
+    exterior.add(spineStrip);
+  }
+  // saucer rim ring + dorsal panel
+  const rim = new THREE.Mesh(new THREE.TorusGeometry(0.485, 0.013, 6, 24), darkMat);
+  rim.rotation.x = Math.PI / 2;
+  rim.scale.set(1, 0.95, 1);
+  rim.position.set(0, 0.02, -0.75);
+  exterior.add(rim);
+  const saucerPanel = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.012, 0.5), ventralMat);
+  saucerPanel.position.set(0, 0.105, -0.85);
+  saucerPanel.rotation.x = 0.12;
+  exterior.add(saucerPanel);
+  // comm dish on a short mast, dorsal spine aft of the saucer
+  const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.008, 0.09, 6), darkMat);
+  mast.position.set(0, 0.145, -0.28);
+  exterior.add(mast);
+  const dish = new THREE.Mesh(
+    new THREE.SphereGeometry(0.055, 10, 5, 0, TWO_PI, 0, Math.PI * 0.42), hullMat);
+  dish.position.set(0, 0.19, -0.28);
+  dish.rotation.x = -2.2; // bowl faces up-forward
+  exterior.add(dish);
+  // engineering greeble cluster: small dark boxes + ventral tanks aft
+  const greebleGeo = new THREE.BoxGeometry(0.045, 0.04, 0.07);
+  for (const [gx, gy, gz, gr] of [
+    [0.09, 0.06, 0.62, 0.3], [0.11, -0.02, 0.7, -0.4], [0.07, 0.09, 0.72, 1.2],
+    [-0.1, 0.04, 0.66, -0.8], [-0.08, -0.05, 0.76, 0.5], [0.02, -0.1, 0.6, 0.9],
+  ]) {
+    const gb = new THREE.Mesh(greebleGeo, darkMat);
+    gb.position.set(gx, gy, gz);
+    gb.rotation.set(gr, gr * 0.7, 0);
+    exterior.add(gb);
+  }
+  for (const side of [1, -1]) {
+    const tank = new THREE.Mesh(new THREE.CapsuleGeometry(0.022, 0.09, 4, 8), darkMat);
+    tank.rotation.x = Math.PI / 2;
+    tank.position.set(side * 0.06, -0.1, 0.88);
+    exterior.add(tank);
+  }
+  // navigation strobes: red port (−X), green starboard (+X), atop the intake rings
+  const strobeMats = [];
+  for (const [side, col] of [[-1, 0xff3020], [1, 0x20ff50]]) {
+    const sm = new THREE.MeshBasicMaterial({ color: col, toneMapped: false });
+    const st = new THREE.Mesh(new THREE.SphereGeometry(0.016, 6, 4), sm);
+    st.position.set(side * 0.66, 0.115, -0.04);
+    exterior.add(st);
+    strobeMats.push({ m: sm, base: new THREE.Color(col) });
   }
 
   // engine glow sprites (additive) at the nacelle rears
@@ -207,14 +288,14 @@ export function createShip(camera) {
   }
   // Live instrument screens: canvases redrawn on a throttle (~9 Hz) from the
   // telemetry main.js passes in opts.cockpit. AU convention (data/scale.js):
-  // helioUnits(au) = 100 + 80*au, so au = (r − 100) / 80, clamped ≥ 0.
+  // helioUnits(au) = 80*au (Sun at origin, no offset), so au = r / 80, clamped ≥ 0.
   const plotScr = screenBase(320, 176, '#050d14');
   const hdgScr = screenBase(256, 160, '#071018');
   const staScr = screenBase(256, 160, '#0a0f0a');
   let screenAcc = 0;
 
   const PLOT_LOGMAX = Math.log10(1 + 70); // covers out to 70 AU
-  const auOf = (r) => Math.max(0, (r - 100) / 80);
+  const auOf = (r) => Math.max(0, r / 80);
 
   function drawPlot(ck) {
     const g = plotScr.g, w = plotScr.w, h = plotScr.h;
@@ -562,6 +643,7 @@ export function createShip(camera) {
   let bank = 0;
   let prevYaw = null;
   let scale = PRESETS.chase.scale;
+  let fSm = NaN; // smoothed hull factor for the chase offset
   rig.position.copy(PRESETS.chase.pos);
 
   const _euler = new THREE.Euler(0, 0, 0, 'YXZ');
@@ -582,6 +664,9 @@ export function createShip(camera) {
     elapsed += dt;
     const { speed = 0, thrusting = false, landed = false } = opts;
 
+    const f = shipScale(SCALE_STATE.s) / 2.6; // hull world factor, true-scale speck at s=0
+    if (Number.isNaN(fSm)) fSm = f;
+    ship.scale.setScalar(f);
     // live instrument screens: redraw on a ~9 Hz throttle, cockpit mode only
     const ck = opts.cockpit;
     if (ck && interior.visible) {
@@ -597,12 +682,18 @@ export function createShip(camera) {
     // mode transition: exponential ease toward preset (~0.4 s settle)
     const preset = PRESETS[mode];
     const k = 1 - Math.exp(-10 * dt);
-    rig.position.lerp(preset.pos, k);
+    // chase offset = preset · smoothed hull factor: world-distance shrinks with
+    // scale (hull sits milli-units away at accurate, 3.7 u at exaggerated) so the
+    // hull stays a visible few-hundred-px model at every slider position
+    fSm += (f - fSm) * k;
+    rig.position.copy(preset.pos).multiplyScalar(fSm);
     scale += (preset.scale - scale) * k;
+    // uniform hull scaling (rig is camera-parented; PRESETS offsets are rig-local,
+    // so they scale with the hull automatically)
     rig.scale.setScalar(scale);
 
     // gentle idle bob (not in cockpit — deck must stay steady)
-    ship.position.y = mode === 'cockpit' ? 0 : Math.sin(elapsed * 1.6) * 0.02;
+    ship.position.y = mode === 'cockpit' ? 0 : Math.sin(elapsed * 1.6) * 0.02 * f; // bob is rig-space: scale with hull or it dominates at accurate
 
     // bank into horizontal turns: signed yaw rate from camera orientation delta.
     // Yaw+ = turning left; banking into the turn means roll left = +rotation.z,
@@ -631,7 +722,10 @@ export function createShip(camera) {
     const s = 0.32 * (0.7 + 0.9 * Math.min(level, 1.5)) * pulse;
     for (const g of glows) g.scale.setScalar(s);
     deflector.scale.setScalar(0.08 * pulse);
+    // nav strobes: sharp blink
+    const strobe = Math.sin(elapsed * 5) > 0.85 ? 2 : 0.15;
+    for (const { m, base } of strobeMats) m.color.copy(base).multiplyScalar(strobe);
   }
 
-  return { rig, setViewMode, cycleView, update, get mode() { return mode; } };
+  return { rig, ship, fill, setViewMode, cycleView, update, get mode() { return mode; } };
 }

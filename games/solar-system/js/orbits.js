@@ -80,11 +80,11 @@ export function bodyPosition(body, tDays, getPositionFn) {
  * timeScale is clamped to [0, 1]; paused freezes the accumulator (advance still returns it).
  */
 export const SIM = {
-  timeScale: 0.05,
+  timeScale: 0.1 / 24, // 0.1 hrs/sec default — slower drift near bodies reads calmer
   paused: false,
   time: 0, // tDays accumulator (days since epoch)
   setTimeScale(v) {
-    this.timeScale = Math.min(1, Math.max(0, v));
+    this.timeScale = Math.min(30, Math.max(0, v));   // matches the slider's 1-30 d/s band; the old 1 d/s clamp yanked the knob back to mid-slider
     return this.timeScale;
   },
   advance(dtSeconds) {

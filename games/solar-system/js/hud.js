@@ -6,6 +6,7 @@
 
 import { BODIES, BODY_MAP } from './data/bodies.js';
 import { PROBE_INFO, PROBE_MAP } from './probes.js';
+import { exagAt } from './data/scale.js';
 
 let handlers = null;
 let els = null; // cached DOM nodes
@@ -82,8 +83,11 @@ const emojiFor = b => EMOJI[b.id] || TYPE_EMOJI[b.type] || '🪐';
 // Style injection (HUD-specific bits not already covered by css/style.css)
 
 const HUD_CSS = `
-.hud-timescale {
+.hud-rightcol {
   position: fixed; top: 20px; right: 20px;
+  display: flex; flex-direction: column; gap: 10px; align-items: flex-end;
+}
+.hud-panel {
   padding: 12px 16px;
   background: var(--panel-bg, rgba(10,14,28,.72));
   border: 1px solid var(--panel-border, rgba(140,170,255,.22));
@@ -93,9 +97,9 @@ const HUD_CSS = `
   font-size: 14px; color: var(--text-dim, #9aa7c7);
   user-select: none;
 }
-.hud-timescale label { display: block; margin-bottom: 6px; }
-.hud-timescale strong { color: var(--text-bright, #eef2ff); }
-.hud-timescale input[type=range] { width: 180px; accent-color: var(--accent, #7fb4ff); }
+.hud-panel label { display: block; margin-bottom: 6px; }
+.hud-panel strong { color: var(--text-bright, #eef2ff); }
+.hud-panel input[type=range] { width: 180px; accent-color: var(--accent, #7fb4ff); }
 
 .hud-help {
   position: fixed; top: 50%; left: 50%;
@@ -317,18 +321,18 @@ function buildReadout(root) {
 }
 
 function buildTimeScale(root) {
-  const panel = el('div', 'hud-timescale');
+  const panel = el('div', 'hud-panel hud-timescale');
   const label = el('label');
   label.append('Time: ');
-  const val = el('strong', null, '1.0');
-  label.append(val, ' days/sec');
-  // Exponential slider: 0..100 → 0.01..1 days/sec (full right = 1.0).
+  const val = el('strong', null, '0.10 hrs/s');
+  label.append(val);
+  // Two-band exponential slider: 0..50 → 0.1..24 hrs/sec; 50..100 → 1..30 days/sec.
   const slider = document.createElement('input');
   slider.type = 'range';
   slider.min = '0';
   slider.max = '100';
   slider.step = '1';
-  slider.value = String(timeToSlider(1));
+  slider.value = String(timeToSlider(0.1 / 24));
   slider.addEventListener('input', () => {
     const v = sliderToTime(Number(slider.value));
     val.textContent = formatTimeScale(v);
@@ -340,6 +344,36 @@ function buildTimeScale(root) {
   panel.append(label, slider, pill);
   root.appendChild(panel);
   return { panel, val, slider, pill };
+}
+
+const scaleLabel = (s) => {
+  if (s <= 0) return 'Accurate';
+  const m = exagAt(s);
+  return `${m < 10 ? m.toFixed(1) : Math.round(m)}×`;
+};
+
+function buildScaleExaggeration(root) {
+  const panel = el('div', 'hud-panel hud-scale');
+  const label = el('label');
+  label.append('Scale: ');
+  const val = el('strong', null, 'Accurate');
+  label.append(val);
+  // p = 0 → true scale; p = 100 → MAX_EXAG up-scale, geometric (exagAt).
+  const slider = document.createElement('input');
+  slider.type = 'range';
+  slider.min = '0';
+  slider.max = '100';
+  slider.step = '0.5';
+  slider.value = '0';
+  slider.title = '0 = true scale (smallest); higher = scaled up (log: equal travel per decade)';
+  slider.addEventListener('input', () => {
+    const s = Number(slider.value) / 100;
+    val.textContent = scaleLabel(s);
+    handlers.onExaggeration(s);
+  });
+  panel.append(label, slider);
+  root.appendChild(panel);
+  return { panel, val, slider };
 }
 
 function buildRingRunUI(root) {
@@ -489,11 +523,21 @@ function buildInfoCard(root) {
 }
 
 // ---------------------------------------------------------------------------
-// Time-scale slider mapping (exponential 0.01 – 1 days/sec; 100% = 1.0)
+// Time-scale slider: first band hours/sec (0.1–24), second band days/sec (1–30,
+// week-to-month jumps for cross-system travel). Unit travels inside the label.
 
-const timeToSlider = v => Math.round(Math.log10(Math.max(v, 0.01) * 100) * 50);
-const sliderToTime = x => Math.round(Math.pow(10, x / 50 - 2) * 100) / 100;
-const formatTimeScale = v => (v < 1 ? v.toFixed(2) : v.toFixed(1));
+const timeToSlider = v => (v <= 1 / 24
+  ? Math.round(50 * Math.log(v / (0.1 / 24)) / Math.log(240))
+  : Math.round(50 + 50 * Math.log(v) / Math.log(30)));
+const sliderToTime = x => (x <= 50
+  ? Math.pow(240, x / 50) * (0.1 / 24)
+  : Math.pow(30, (x - 50) / 50));
+const formatTimeScale = v => (v < 1
+  ? `${(v * 24 < 1 ? v * 24 : v * 24).toFixed(v * 24 < 1 ? 2 : 1)} hrs/s`
+  : `${v < 10 ? v.toFixed(1) : Math.round(v)} d/s`);
+const fmtEta = (s) => (s < 60 ? `${Math.ceil(s)}s`
+  : s < 3600 ? `${Math.floor(s / 60)}m ${Math.ceil(s % 60)}s`
+  : `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`);
 
 const FACTS_PER_CARD = 4;
 
@@ -596,7 +640,7 @@ function toggleNav() {
   if (opening) {
     if (document.pointerLockElement) document.exitPointerLock();
   } else if (els.nav.dataset.lockedBefore === '1') {
-    document.querySelector('canvas')?.requestPointerLock?.();
+    document.querySelector('canvas')?.requestPointerLock?.()?.catch?.(() => {});
   }
 }
 
@@ -635,7 +679,10 @@ export function initHUD(root, h) {
 
   buildCrosshair(root);
   const readout = buildReadout(root);
-  const timeScale = buildTimeScale(root);
+  const rightCol = el('div', 'hud-rightcol');
+  root.appendChild(rightCol);
+  const timeScale = buildTimeScale(rightCol);
+  const scaleUI = buildScaleExaggeration(rightCol);
   const ringRunUI = buildRingRunUI(root);
   const nav = buildNavList(root);
   const help = buildHelp(root);
@@ -648,6 +695,8 @@ export function initHUD(root, h) {
     takeoff: readout.takeoff,
     tsVal: timeScale.val,
     tsSlider: timeScale.slider,
+    scVal: scaleUI.val,
+    scSlider: scaleUI.slider,
     nav: nav.nav,
     navItems: nav.items,
     help,
@@ -677,6 +726,11 @@ export function initHUD(root, h) {
       hideInfoCard();
     }
   });
+  // Pointer-locked WebKit fires `click` (not contextmenu) for right-button —
+  // close on press so the card can't get stuck open behind a facts refresh.
+  document.addEventListener('mousedown', (e) => {
+    if (e.button === 2 && els.card.classList.contains('show')) hideInfoCard();
+  });
   return els;
 }
 
@@ -684,11 +738,19 @@ export function updateHUD(state) {
   if (!els || !state) return;
   latest = { ...latest, ...state };
 
-  els.speedVal.textContent = `${Math.round(latest.speed)} u/s`;
+  const _au = latest.speed / 80; // 80 game units = 1 AU
+  els.speedVal.textContent = _au >= 0.01
+    ? `${_au.toPrecision(2)} AU/s`
+    : `${(_au * 1.496e8).toLocaleString('en-US', { maximumFractionDigits: 0 })} km/s`;
   els.modeVal.textContent = MODE_LABEL[latest.mode] || latest.mode;
 
   const target = latest.targetId ? (BODY_MAP[latest.targetId] || PROBE_MAP[latest.targetId]) : null;
   els.targetLine.textContent = target ? `Target: ${emojiFor(target)} ${target.name}` : '';
+  if (latest.nearestDist != null) {
+    const nd = latest.nearestDist;
+    els.targetLine.textContent += nd / 80 >= 0.01 ? ` · ${(nd / 80).toPrecision(2)} AU` : ` · ${Math.round(nd * 1.87e6).toLocaleString('en-US')} km`;
+  }
+  if (latest.eta != null) els.targetLine.textContent += ` · ETA ${fmtEta(latest.eta)}`;
   els.takeoff.classList.toggle('show', latest.mode === 'LANDED');
 
   // Sync nav selection.
@@ -710,6 +772,13 @@ export function updateHUD(state) {
     const v = state.timeScale;
     els.tsSlider.value = String(timeToSlider(v));
     els.tsVal.textContent = formatTimeScale(v);
+  }
+
+  // Sync the exaggeration slider when scale changed elsewhere (no feedback loop).
+  if (state.exaggeration !== undefined && state.exaggeration !== null) {
+    const s = Number(state.exaggeration);
+    els.scSlider.value = String(s * 100);
+    els.scVal.textContent = scaleLabel(s);
   }
 }
 

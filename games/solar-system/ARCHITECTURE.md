@@ -40,9 +40,11 @@ export const BODIES = [ Body, ... ]   // 27 bodies, ids unique strings
 //   palette: {base, spot, atmo?},           // hex strings for procedural.js
 //   kind: 'sun'|'gas'|'ice'|'rocky'|'dwarf'|'moonBig'|'moon'|'moonlet'|'comet',
 //        // mesh/texture selection; ringed planets are kind 'gas' + rings flag in facts game_notes
-//   orbit: { a, e, iDeg, nodeDeg, periDeg, m0Deg, periodDays },
-//        // a in GAME UNITS (heliocentric for planets/dwarfs/comets; km→game for moons per
-//        // orbits.md scale table). Comets: real e/i preserved (retrograde flagged via periodDays<0).
+//   orbit: { a, e, iDeg, nodeDeg, periDeg, m0Deg, periodDays, km?, ringed? },
+//        // a in GAME UNITS, baked true-scale at s=0: helioUnits(au) for planets/dwarfs/comets,
+//        // moonOrbitTrue(km) for moons. Moons additionally keep km (real orbit km) and ringed
+//        // (bool); applyExaggeration passes the PARENT's current display radius into moonOrbitAt.
+//        // Comets: real e/i preserved (retrograde flagged via periodDays<0).
 //   facts: string[],                        // 2–3 kid-friendly wow facts, ≤15 words each
 //   didYouKnow: string|null,
 //   stats: { diameterKm, massEarths, dayLength, yearLength, tempC, moonCount, distanceAU,
@@ -113,8 +115,8 @@ autopilot/landing update → composer render → HUD update.
 
 ### js/hud.js
 ```js
-export function initHUD(root, handlers) // handlers: {onSelectBody(id), onTimeScale(v), onTakeOff()}
-export function updateHUD(state)        // {speed, targetId, mode, timeScale, position}
+export function initHUD(root, handlers) // handlers: {onSelectBody(id), onTimeScale(v), onExaggeration(s), onTakeOff()}
+export function updateHUD(state)        // {speed, targetId, mode, timeScale, exaggeration, position}
 export function showInfoCard(bodyId) / hideInfoCard()
 ```
 Pure DOM/CSS; no three.js. Kid-friendly: big type, emoji icons, short lines, no jargon.
@@ -128,20 +130,43 @@ Y-up, ecliptic plane = XZ. Sun at origin. +X toward vernal equinox reference.
 
 ## Scale constants (single authority — js/data/scale.js)
 ```js
-// js/data/scale.js
-export function helioUnits(au)      { return 100 + 80 * au; }
-export function moonUnits(km)       { return 8 + 26 * Math.sqrt(km / 1e6); }
-export function bodyRadiusUnits(b)  { // per-kind display radii, game units
-  const T = { sun: 30, gas: 14, ice: 10, rocky: 5, dwarf: 1.6,
-              moonBig: 2.4, moon: 1.3, moonlet: 0.5, comet: 0.8, asteroid: 0.6 };
-  return T[b.kind] ?? 2;
-}
+export const AU = 80;                                   // game units per AU; Sun at origin, NO offset
+export function helioUnits(au)          { return AU * au; }
+export function bodyRadiusTrue(radiusKm){ return radiusKm / 149597870.7 * AU; }
+export const KIND_EXAG = { sun: 10, gas: 5, ice: 3.5, rocky: 1.7, dwarf: 0.55,
+                           moonBig: 0.8, moon: 0.45, moonlet: 0.2, comet: 0.3, asteroid: 0.25 };
+export const MAX_EXAG = 45;         // slider max, derived from Sun/Mercury geometry (below)
+export function exagAt(s)           { return Math.pow(MAX_EXAG, s); }  // geometric 1× → 45×
+export function bodyRadiusAt(b, s)  // bodyRadiusTrue(b) × exagAt(s) — uniform multiplier, ratios exact
+export function moonOrbitTrue(km)   { return km / 149597870.7 * AU; }
+export function moonOrbitAt(km, parentR, ringed, s) // max(true×m, parentR×1.1 + 0.01); parentR = parent's CURRENT display radius (BODY_MAP lookup in main.js)
+export function jwstOffsetUnits(s)  { return 0.8 * Math.pow(10 / 0.8, s); }
+export function collisionMarginAt(b, s) // bodyRadiusAt(b, s) × 1.05 + 0.01
+export function shipScale(s)        { return 2e-4 * Math.pow(100, s); }  // hull world size; 0.02u at max
+export const SCALE_STATE = { s: 0 }; // exaggeration slider: 0 = TRUE SCALE (default), 1 = MAX_EXAG
 ```
+
+The slider is LOGARITHMIC: HUD position p ∈ [0,100] → s = p/100 → multiplier m = 45^s (equal travel per
+decade; the old 10× look sits at p≈61). Labels read "Accurate" → "6.7×" → "45×". MAX_EXAG is derived,
+from geometry: Mercury's perihelion (a=0.387 AU, e=0.2056) is 24.6u and the Sun's true display radius is
+0.372u, so the Sun's sphere would touch Mercury's orbit at ~66× — the cap is ~0.68 of that (limb at ⅔ of the perihelion distance, ~8u clear). The cap applies
+to the MULTIPLIER, uniformly: every body scales by the same m, so body-to-body ratios never distort and
+no body is individually capped. Planet orbit geometry (elements, spacing) is exact and NEVER scaled. At
+true scale most bodies are far smaller than a pixel, so celestial.js keeps them clickable via invisible
+pick proxies floored in screen space (max(displayRadius, camDist×0.004) ≈ 3px). bodies.js bakes defaults
+at s=0 (`displayRadius = bodyRadiusTrue`, planets `orbit.a = helioUnits(au)`, moons `orbit.a =
+moonOrbitTrue(km)`); main.js `applyExaggeration(s)` re-derives everything live from `SCALE_STATE.s`.
+The hull scales with `shipScale(s)` (0.02u at max — ≈2% of Jupiter, ≈18% of Earth display radius, so
+planets dominate at the top of the slider); ship.js divides by the 2.6u native hull model size and the
+chase-cam offset is hull-locked, so the ship reads as a few-hundred-px model at every slider position.
+Belt rocks scale by Vesta's ratio^(s−1) (≈13 km diameter at s=0). Keyboard speed scales via
+f(s) = 400^(s−1)/(1+3s) on THRUST 250 (terminal speed has THRUST/DAMP parity with autopilot
+CRUISE_SPEED 250); Shift hyperdrive multiplies on top in two levels. Proximity crawl fades speed toward
+0.005× inside a 0.5·120^s u bubble around the nearest body (manual and autopilot share it); autopilot
+arrival/brake distances are body-radius relative.
+
 Assign `kind`: sun=Sun; gas=Jupiter/Saturn; ice=Uranus/Neptune; rocky=Mercury/Venus/Earth/Mars;
 dwarf=Pluto/Ceres; moonBig=Moon/Ganymede/Titan/Callisto/Io/Europa/Enceladus/Triton/Rhea;
 moon=Mimas/Umbriel; moonlet=Phobos/Deimos; comet=comets; belt asteroids handled in celestial.js.
-Store `orbit.a` in GAME UNITS computed with these helpers at module load (real AU/km stays in
-`stats`/`radiusKm`). PLANNER DECISION (rev2 after playtest): linear heliocentric spacing —
-`helioUnits(au) = 100 + 80·au`, `moonUnits(km) = 8 + 26·√(km/1e6)` — real relative spacing,
-playable travel; real Keplerian elements (e, i, Ω, ω, periodDays) preserved. Sun is landable
-('surface', stylized photosphere touchdown).
+Real AU/km stays in `stats`/`radiusKm`. Real Keplerian elements (e, i, Ω, ω, periodDays) preserved.
+Sun is landable ('surface', stylized photosphere touchdown).

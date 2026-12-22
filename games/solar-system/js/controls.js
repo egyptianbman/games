@@ -12,17 +12,65 @@
 //   virtual         — { thrust: -1..1, brake: bool } written by the HUD touch buttons.
 
 import * as THREE from 'three';
+import { SCALE_STATE } from './data/scale.js';
+import { BODIES, BODY_MAP } from './data/bodies.js';
+import { SIM, propagate } from './orbits.js';
 
 const LOOK_SPEED = 0.0022;                    // radians per pixel of mouse movement
 const TOUCH_LOOK_SPEED = 0.004;               // radians per pixel of finger drag — tuned by feel: a
                                               // full-width swipe should turn the camera ~180°
 const MAX_PITCH = Math.PI / 2 - 0.01;         // clamp just short of straight up/down
-const THRUST = 100;                           // game units/s^2 — top speed ≈ THRUST/DAMPING = 100 u/s
+const THRUST = 250;                           // base game units/s^2 at s=1; scaled by f(s)=400^(s-1) below (x2.5: chase-able cruise)
 const DAMPING = 1.0;                          // exponential damping per second (gentle, space-sim feel)
 const BRAKE_DAMPING = 5.0;                    // X-key hard damp
-const BOOST = 4;                              // Shift multiplies thrust (and top speed)
 const TAP_MAX_DIST = 10;                      // px — movement under this on release counts as a tap…
 const TAP_MAX_MS = 350;                       // …and the press must be under this long
+const CRAWL_MIN = 0.005;                       // crawl floor: terminal approach crawls at ANY slider position
+
+// Per-frame body-position memo: SIM.time advances once per frame before update(),
+// so the cache self-invalidates each new frame. Parents precede children in
+// BODIES; the recursion covers moons of moons either way.
+let _posT = NaN;
+const _posCache = new Map();
+function bodyWorldPos(b) {
+  if (_posT !== SIM.time) { _posT = SIM.time; _posCache.clear(); }
+  let p = _posCache.get(b.id);
+  if (p === undefined) {
+    p = b.orbit ? propagate(b.orbit, SIM.time) : new THREE.Vector3();
+    if (b.parent) p.add(bodyWorldPos(BODY_MAP[b.parent]));
+    _posCache.set(b.id, p);
+  }
+  return p;
+}
+
+// Proximity auto-crawl factor (shared with autopilot.js): 1 in free flight,
+// fading linearly to CRAWL_MIN inside the crawl zone around the NEAREST body.
+// Zone = 0.5·120^s u — a 0.5u precision bubble at true scale, 60u at full
+// exaggeration (geometric, so both ends stay useful).
+export function crawlFactor(cameraPos) {
+  let best = null, bestD2 = Infinity;
+  for (const b of BODIES) {
+    const d2 = cameraPos.distanceToSquared(bodyWorldPos(b));
+    if (d2 < bestD2) { bestD2 = d2; best = b; }
+  }
+  const zone = 0.5 * Math.pow(120, SCALE_STATE.s);
+  return Math.min(1, Math.max(CRAWL_MIN, Math.sqrt(bestD2) / zone));
+}
+
+// Shift hyperdrive: distinct shift keys currently down — 0 normal, 1 fast, 2 very-fast.
+// Shift boosts WITHOUT cancelling the autopilot (manual + autopilot both read
+// boostMultiplier()). Owned by the key handlers below; blur / lock loss clear it.
+const _shifts = new Set();
+export function boostLevel() { return _shifts.size; }
+
+// Shift hyperdrive multiplier — single source for manual flight and autopilot: strong
+// at true scale (terminal speeds are tiny there), easing to ~1x (level 1) / 3x (level 2) at max scale.
+export function boostMultiplier() {
+  const s = SCALE_STATE.s;
+  return _shifts.size === 2 ? 3 * (1 + 99 * (1 - s))
+    : _shifts.size === 1 ? 1 + 9 * (1 - s) : 1;
+}
+
 
 export function createControls(camera, dom) {
   const keys = Object.create(null);
@@ -115,13 +163,32 @@ export function createControls(camera, dom) {
     if (document.pointerLockElement !== dom) {
       // release all keys when focus/lock is lost so nothing sticks
       for (const k in keys) keys[k] = false;
+      rightDown = false;
+      api.freeLook = false;
     }
   });
 
   // ---------- mouse-look ----------
+  // Right button held while pointer-locked = free-look: rotates the camera
+  // directly (autopilot pauses orientation writes and holds the path on pure
+  // homing; releasing eases the view back). Plain mousemove never steers or
+  // cancels anything.
+  let rightDown = false;
+  document.addEventListener('mousedown', (e) => { if (e.button === 2) rightDown = true; });
+  document.addEventListener('mouseup', (e) => { if (e.button === 2) { rightDown = false; api.freeLook = false; } });
+  dom.addEventListener('contextmenu', (e) => e.preventDefault());
   document.addEventListener('mousemove', (e) => {
-    if (!enabled) return;
     if (document.pointerLockElement !== dom) return;   // only while locked = real look input
+    if (!enabled) {
+      if (rightDown) {
+        euler.setFromQuaternion(camera.quaternion, 'YXZ');
+        euler.y -= e.movementX * LOOK_SPEED;
+        euler.x = Math.max(-MAX_PITCH, Math.min(MAX_PITCH, euler.x - e.movementY * LOOK_SPEED));
+        camera.quaternion.setFromEuler(euler);
+        api.freeLook = true;
+      }
+      return;
+    }
     targetYaw -= e.movementX * LOOK_SPEED;
     targetPitch -= e.movementY * LOOK_SPEED;
     targetPitch = Math.max(-MAX_PITCH, Math.min(MAX_PITCH, targetPitch));
@@ -130,14 +197,18 @@ export function createControls(camera, dom) {
   // ---------- keys ----------
   addEventListener('keydown', (e) => {
     keys[e.code] = true;
+    if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') { _shifts.add(e.code); }
     if (e.code === 'Space') {
       // Space cancels all velocity (dead-stop).
       velocity.set(0, 0, 0);
       e.preventDefault();
     }
   });
-  addEventListener('keyup', (e) => { keys[e.code] = false; });
-  addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
+  addEventListener('keyup', (e) => {
+    keys[e.code] = false;
+    if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') { _shifts.delete(e.code); }
+  });
+  addEventListener('blur', () => { for (const k in keys) keys[k] = false; _shifts.clear(); rightDown = false; api.freeLook = false; });
   // Virtual thrust from on-screen touch buttons (js/hud.js touch cluster).
   const virtual = { thrust: 0, brake: false };
 
@@ -157,6 +228,8 @@ export function createControls(camera, dom) {
     cancelAutopilot: false,
     // additive: manual-input flag (poll + clear in autopilot)
     manualInput: false,
+    // additive: right-button free-look active (autopilot holds path, skips orientation)
+    freeLook: false,
     // additive: touch UI hooks — onTap(clientX, clientY) set by main.js for
     // tap-to-pick; virtual read/written by the HUD touch buttons.
     onTap: null,
@@ -172,8 +245,9 @@ export function createControls(camera, dom) {
       pitch += (targetPitch - pitch) * k;
       camera.quaternion.setFromEuler(euler.set(pitch, yaw, 0, 'YXZ'));
 
-      // modifiers: Shift boost ×4, X brake
-      const boost = (keys.ShiftLeft || keys.ShiftRight) ? BOOST : 1;
+      // modifiers: Shift hyperdrive, X brake
+      const boost = boostMultiplier();
+      const crawl = crawlFactor(camera.position);   // proximity auto-crawl (shared with autopilot)
       const braking = !!keys.KeyX || virtual.brake;
       speedMul = boost;
 
@@ -193,7 +267,7 @@ export function createControls(camera, dom) {
       // single axis, so no normalize (keeps fractional values honest)
       else if (virtual.thrust !== 0) _acc.addScaledVector(_fwd, virtual.thrust);
 
-      velocity.addScaledVector(_acc, THRUST * boost * dt);
+      velocity.addScaledVector(_acc, THRUST * Math.pow(400, SCALE_STATE.s - 1) / (1 + 3 * SCALE_STATE.s) * boost * crawl * dt);
 
       // exponential damping (forgiving: thrust accelerates, release coasts to a stop)
       const damp = braking ? BRAKE_DAMPING : DAMPING;

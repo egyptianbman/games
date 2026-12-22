@@ -16,12 +16,12 @@
 //   probePosition(probe, tDays, earthPos) — live world position (autopilot-safe)
 
 import * as THREE from 'three';
-import { helioUnits } from './data/scale.js';
+import { helioUnits, SCALE_STATE, jwstOffsetUnits } from './data/scale.js';
 
 const DEG = Math.PI / 180;
 const DAYS_PER_YEAR = 365.25;
-const JWST_OFFSET = 10; // game units beyond Earth. Real Sun–Earth L2 sits 0.01 AU past
-                        // Earth; exaggerated here so it clears Earth's display sphere.
+// JWST sits beyond Earth by jwstOffsetUnits(SCALE_STATE.s): 0.8u at true scale, 10u at full
+// exaggeration. Real Sun–Earth L2 sits 0.01 AU past Earth; exaggerated so it clears Earth's sphere.
 
 // Ecliptic lon/lat → unit vector in the Three.js Y-up frame (ecliptic plane = XZ,
 // +Y = ecliptic north) — the same mapping orbits.js uses: (x, y, z) = (cosβ·cosλ, sinβ, −cosβ·sinλ).
@@ -180,7 +180,7 @@ export function probePosition(probe, tDays, earthPos) {
     if (!earthPos) return null;
     const d = earthPos.length();
     if (d < 1e-6) return null;
-    return earthPos.clone().multiplyScalar((d + JWST_OFFSET) / d);
+    return earthPos.clone().multiplyScalar((d + jwstOffsetUnits(SCALE_STATE.s)) / d);
   }
   // Anchored epochs: t is clamped to the probe's epoch day, so a probe never
   // extrapolates backwards into negative radii (NH sits at 1 AU pre-launch).
@@ -316,14 +316,18 @@ export function buildProbes() {
     g.add(dot, icon);
     group.add(g);
     p._node = g; // cached target for updateProbes
+    p._dot = dot; p._icon = icon;
   }
   return group;
 }
 
 /** Reposition every probe. Call each frame after the body positions update (Earth first — JWST follows). */
 export function updateProbes(tDays, earthPos) {
+  const ik = 0.22 + 0.78 * SCALE_STATE.s;   // markers shrink toward true scale at s=0
+  const dk = 0.3 + 0.7 * SCALE_STATE.s;
   for (const p of PROBE_INFO) {
     const pos = probePosition(p, tDays, earthPos);
     if (pos && p._node) p._node.position.copy(pos);
+    if (p._icon) { p._dot.scale.setScalar(0.014 * dk); p._icon.scale.setScalar(0.045 * ik); }
   }
 }
