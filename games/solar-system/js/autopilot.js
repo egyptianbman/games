@@ -87,6 +87,7 @@ export function createAutopilot(camera, controls) {
       active = true;
       controls.setEnabled(false);
       controls.velocity.set(0, 0, 0);
+      apSpd = 0;                       // next leg starts from standstill — a stale hyperdrive ramp would slingshot the first frames
       controls.manualInput = false;
       controls.cancelAutopilot = false;
       controls.freeLook = false;
@@ -221,10 +222,14 @@ export function createAutopilot(camera, controls) {
         _desired.lerp(_toTarget, 0.5).normalize();
       }
       apSpd += (speed - apSpd) * (1 - Math.exp(-dt / 1.5)); // ramp like manual accel, not an instant jump
-      camera.position.addScaledVector(_desired, apSpd * dt);
+      // cap the MOVE (not just the ramp target) at the arrival rule: the hyperdrive
+      // ramp (tau 1.5 s) cannot decay inside the brake zone, so unclamped the last
+      // frames tunnel through the shell at ~cruise×300 — the twitchy arrival
+      const eff = Math.min(apSpd, (dist - arrive) / 0.3);
+      camera.position.addScaledVector(_desired, eff * dt);
 
       // keep the HUD speed readout meaningful during transfer
-      controls.velocity.copy(_desired).multiplyScalar(apSpd);
+      controls.velocity.copy(_desired).multiplyScalar(eff);
     },
   };
 

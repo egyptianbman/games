@@ -389,8 +389,8 @@ function frame() {
     : landing.state === 'approach' ? 'APPROACH'
     : autopilot.active ? 'AUTOPILOT' : 'FLIGHT';
   const tgtId = autopilot.targetId ?? ringTargetId ?? nearestId;
-  const tgtG = groups.get(tgtId);
-  const tgtD = tgtG ? _camWorld.distanceTo(tgtG.position) : bestD;
+  const tgtP = tgtId ? (groups.get(tgtId)?.position ?? navPosFn(tgtId)) : null;
+  const tgtD = tgtP ? _camWorld.distanceTo(tgtP) : bestD;
   const spd = controls.velocity.length();
   const eta = autopilot.active && spd > 1e-6 ? tgtD / spd : null;
 
