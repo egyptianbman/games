@@ -156,6 +156,9 @@ canvas {
   color: var(--text-dim);
   cursor: pointer;
   transition: background 0.15s ease, color 0.15s ease;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
 }
 
 .nav-list li:hover,
@@ -167,6 +170,8 @@ canvas {
 .nav-list li .nav-emoji {
   margin-right: 8px;
 }
+.nav-list li .nav-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nav-list li .nav-dist { flex: none; margin-left: auto; white-space: nowrap; }
 
 /* --- info card (bottom-left, kid-friendly) ----------------------------------- */
 
@@ -229,7 +234,9 @@ canvas {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: radial-gradient(ellipse at center, #0b1024 0%, var(--space-black) 70%);
+  /* translucent veil: the live solar system renders behind the card */
+  background: rgba(4, 6, 16, 0.35);
+  backdrop-filter: blur(3px);
   transition: opacity 0.6s ease;
 }
 
@@ -238,26 +245,56 @@ canvas {
   pointer-events: none;
 }
 
-.splash-inner {
+.splash-card {
+  padding: 34px 48px 30px;
   text-align: center;
+  background: var(--panel-bg, rgba(10, 14, 28, 0.72));
+  border: 1px solid var(--panel-border, rgba(140, 170, 255, 0.22));
+  border-radius: 20px;
+  box-shadow: 0 0 48px rgba(90, 130, 255, 0.25);
+  backdrop-filter: blur(12px);
 }
 
 .splash-emoji {
-  font-size: 64px;
+  font-size: 56px;
   animation: splash-float 2.4s ease-in-out infinite;
 }
 
 .splash h1 {
-  margin-top: 12px;
-  font-size: 40px;
+  margin-top: 10px;
+  font-size: 38px;
   letter-spacing: 2px;
   text-shadow: 0 0 24px rgba(127, 180, 255, 0.6);
 }
 
-.splash p {
-  margin-top: 10px;
+.splash-status {
+  margin-top: 14px;
+  min-height: 20px;
   color: var(--text-dim);
-  font-size: 17px;
+  font-size: 15px;
+}
+
+.splash-progress {
+  width: 320px;
+  height: 6px;
+  margin: 14px auto 0;
+  border-radius: 999px;
+  background: rgba(140, 170, 255, 0.15);
+  overflow: hidden;
+}
+
+.splash-bar {
+  width: 0%;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent, #7fb4ff), #b48cff);
+  transition: width 0.3s ease;
+}
+
+.splash-keys {
+  margin-top: 20px;
+  color: var(--text-dim);
+  font-size: 14px;
 }
 
 @keyframes splash-float {

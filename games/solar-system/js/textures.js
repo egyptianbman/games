@@ -7,6 +7,16 @@ import * as THREE from 'three';
 
 const TEX = 'assets/textures';
 
+// Shared progress for the intro card: every texture request registers with
+// this manager, so the bar reports real loaded/total counts and real completion.
+const _mgr = new THREE.LoadingManager();
+let _onProgress = null;
+_mgr.onProgress = (url, loaded, total) => _onProgress?.(url, loaded, total);
+/** onLoadProgress(cb) — cb(url, loaded, total) as each texture finishes. */
+export function onLoadProgress(cb) { _onProgress = cb; }
+/** Resolves once every started load has settled (finished or failed). */
+export const texturesSettled = new Promise((res) => { _mgr.onLoad = res; });
+
 // body.id → equirectangular day map (Solar System Scope set, 1024×512).
 // Bodies not listed here (ceres, io, europa, ganymede, callisto, titan, enceladus,
 // triton, rhea, mimas, umbriel, phobos, deimos) have no texture and keep
@@ -43,7 +53,7 @@ function loadTexture(url, colorSpace) {
     };
     const timer = setTimeout(() => done(null), TIMEOUT_MS);
     // TextureLoader defaults to crossOrigin='anonymous' (required: ACAO sources).
-    new THREE.TextureLoader().load(
+    new THREE.TextureLoader(_mgr).load(
       url,
       (tex) => {
         tex.colorSpace = colorSpace;

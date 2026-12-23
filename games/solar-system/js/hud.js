@@ -44,7 +44,6 @@ const GROUPS = [
   { label: 'Sun', match: b => b.type === 'star' },
   { label: 'Planets', match: b => b.type === 'planet' },
   { label: 'Dwarf planets', match: b => b.type === 'dwarf' },
-  { label: 'Moons', match: b => b.type === 'moon' },
   { label: 'Comets', match: b => b.type === 'comet' },
 ];
 
@@ -66,11 +65,15 @@ const HELP_KEYS = [
   ['W A S D', 'Fly'],
   ['Q / E', 'Up / down'],
   ['Mouse', 'Look around'],
-  ['V', 'View mode'],
-  ['Shift', 'Boost'],
+  ['Shift', 'Boost (hold both = hyperdrive)'],
   ['X', 'Brake'],
+  ['Space', 'Dead-stop'],
   ['Tab', 'Destination list'],
-  ['F', 'Info card'],
+  ['Click', 'Pick body under crosshair'],
+  ['Right-click', 'Close info card'],
+  ['Hold RMB', 'Free-look on autopilot'],
+  ['F', 'Info card for target'],
+  ['V', 'View mode'],
   ['L', 'Land / take off'],
   ['R', 'Assist mode: autopilot / ring run'],
   ['Esc', 'Cancel / take off'],
@@ -123,6 +126,50 @@ const HUD_CSS = `
 }
 .hud-help .hud-help-hint { margin-top: 10px; font-size: 13px; color: var(--text-dim, #9aa7c7); }
 
+.hud-hint {
+  position: fixed; bottom: 30px; left: 50%;
+  transform: translate(-50%, 10px);
+  padding: 10px 22px;
+  font-size: 14px; color: var(--text-bright, #eef2ff);
+  background: var(--panel-bg, rgba(10,14,28,.72));
+  border: 1px solid var(--panel-border, rgba(140,170,255,.22));
+  border-radius: 999px;
+  box-shadow: 0 0 24px rgba(90,130,255,.18);
+  backdrop-filter: blur(8px);
+  opacity: 0; pointer-events: none;
+  transition: opacity 0.35s ease, transform 0.35s ease;
+  user-select: none; white-space: nowrap;
+}
+.hud-hint.show { opacity: 1; transform: translate(-50%, 0); }
+
+#hud .hud-help-chip {   /* id-level: #hud > * re-enables pointer-events on every child */
+  position: fixed; right: 16px; bottom: 16px;
+  padding: 7px 13px;
+  font-size: 13px; color: var(--text-dim, #9aa7c7);
+  background: var(--panel-bg, rgba(10,14,28,.72));
+  border: 1px solid var(--panel-border, rgba(140,170,255,.22));
+  border-radius: 999px;
+  backdrop-filter: blur(8px);
+  /* passive reminder only — H opens help; must never intercept a click */
+  pointer-events: none;
+  user-select: none;
+}
+body.touch .hud-help-chip { display: none; }  /* touch has the ❓ button */
+
+#hud .hud-picklabel {
+  position: fixed; top: calc(50% + 26px); left: 50%;
+  transform: translateX(-50%);
+  padding: 4px 12px;
+  font-size: 13px; color: var(--text-dim, #9aa7c7);
+  background: var(--panel-bg, rgba(10,14,28,.55));
+  border-radius: 999px;
+  pointer-events: none;   /* id-level: #hud > * re-enables on plain children */
+  user-select: none; white-space: nowrap;
+  opacity: 0; transition: opacity 0.2s ease;
+}
+#hud .hud-picklabel.show { opacity: 1; }
+.nav-dist { color: var(--text-dim); font-size: 12px; margin-left: 6px; }
+
 .takeoff-btn {
   display: none;
   margin-top: 8px;
@@ -145,7 +192,6 @@ const HUD_CSS = `
 }
 .nav-group-label:first-child { margin-top: 0; }
 .nav-list li.nav-moon { padding-left: 26px; font-size: 15px; }
-.nav-list li .nav-parent { color: var(--text-dim); font-size: 13px; }
 
 .info-card .card-head { display: flex; align-items: center; gap: 12px; }
 .info-card .card-emoji { font-size: 44px; line-height: 1; }
@@ -333,6 +379,7 @@ function buildTimeScale(root) {
   slider.max = '100';
   slider.step = '1';
   slider.value = String(timeToSlider(0.1 / 24));
+  slider.title = 'Orbit speed — how fast the planets move';
   slider.addEventListener('input', () => {
     const v = sliderToTime(Number(slider.value));
     val.textContent = formatTimeScale(v);
@@ -414,25 +461,26 @@ function renderRingResult(card, r) {
 function buildNavList(root) {
   const nav = el('ul', 'nav-list');
   const items = new Map(); // bodyId -> li
+  const addBody = (body, depth) => {
+    const li = el('li');
+    li.dataset.bodyId = body.id;
+    li.appendChild(el('span', 'nav-emoji', emojiFor(body)));
+    li.appendChild(el('span', 'nav-name', body.name));
+    if (depth > 0) li.classList.add('nav-moon');   // indented sub-row of its parent
+    li.appendChild(el('span', 'nav-dist'));
+    li.addEventListener('click', () => handlers.onSelectBody(body.id));
+    nav.appendChild(li);
+    items.set(body.id, li);
+    // moons nest directly beneath their parent's row
+    for (const child of BODIES) {
+      if (child.type === 'moon' && child.parent === body.id) addBody(child, depth + 1);
+    }
+  };
   for (const group of GROUPS) {
     const members = BODIES.filter(group.match);
     if (members.length === 0) continue;
     nav.appendChild(el('li', 'nav-group-label', group.label));
-    for (const body of members) {
-      const li = el('li');
-      li.dataset.bodyId = body.id;
-      const emoji = el('span', 'nav-emoji', emojiFor(body));
-      li.appendChild(emoji);
-      li.appendChild(document.createTextNode(body.name));
-      if (body.type === 'moon' && body.parent) {
-        li.classList.add('nav-moon');
-        const parent = BODY_MAP[body.parent];
-        if (parent) li.appendChild(el('span', 'nav-parent', ` (${parent.name})`));
-      }
-      li.addEventListener('click', () => handlers.onSelectBody(body.id));
-      nav.appendChild(li);
-      items.set(body.id, li);
-    }
+    for (const body of members) addBody(body, 0);
   }
   // Real deep-space probes (js/probes.js) — their own navigable section.
   nav.appendChild(el('li', 'nav-group-label', 'Deep Space Probes'));
@@ -440,7 +488,8 @@ function buildNavList(root) {
     const li = el('li');
     li.dataset.bodyId = probe.id;
     li.appendChild(el('span', 'nav-emoji', emojiFor(probe)));
-    li.appendChild(document.createTextNode(probe.name));
+    li.appendChild(el('span', 'nav-name', probe.name));
+    li.appendChild(el('span', 'nav-dist'));
     li.addEventListener('click', () => handlers.onSelectProbe(probe.id));
     nav.appendChild(li);
     items.set(probe.id, li);
@@ -638,6 +687,7 @@ function toggleNav() {
   if (opening) els.nav.dataset.lockedBefore = document.pointerLockElement ? '1' : '0';
   els.nav.classList.toggle('open');
   if (opening) {
+    handlers.onNavOpen?.();
     if (document.pointerLockElement) document.exitPointerLock();
   } else if (els.nav.dataset.lockedBefore === '1') {
     document.querySelector('canvas')?.requestPointerLock?.()?.catch?.(() => {});
@@ -647,6 +697,7 @@ function toggleNav() {
 function onKeyDown(e) {
   const tag = document.activeElement && document.activeElement.tagName;
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  hideHint();   // any key = engaged; the hint has done its job
   switch (e.key) {
     case 'Tab': {
       e.preventDefault();
@@ -686,6 +737,10 @@ export function initHUD(root, h) {
   const ringRunUI = buildRingRunUI(root);
   const nav = buildNavList(root);
   const help = buildHelp(root);
+  root.appendChild(el('div', 'hud-help-chip', 'H · Controls'));
+  const pickLabel = el('div', 'hud-picklabel');
+  root.appendChild(pickLabel);
+  pickLabelEl = pickLabel;
   const card = buildInfoCard(root);
 
   els = {
@@ -739,13 +794,19 @@ export function updateHUD(state) {
   latest = { ...latest, ...state };
 
   const _au = latest.speed / 80; // 80 game units = 1 AU
-  els.speedVal.textContent = _au >= 0.01
+  const _boost = latest.boost || 0;
+  els.speedVal.textContent = (_au >= 0.01
     ? `${_au.toPrecision(2)} AU/s`
-    : `${(_au * 1.496e8).toLocaleString('en-US', { maximumFractionDigits: 0 })} km/s`;
+    : `${(_au * 1.496e8).toLocaleString('en-US', { maximumFractionDigits: 0 })} km/s`)
+    + (_boost > 1.01 ? ` ⚡×${_boost < 10 ? Math.round(_boost * 10) / 10 : Math.round(_boost)}` : '');
   els.modeVal.textContent = MODE_LABEL[latest.mode] || latest.mode;
 
-  const target = latest.targetId ? (BODY_MAP[latest.targetId] || PROBE_MAP[latest.targetId]) : null;
-  els.targetLine.textContent = target ? `Target: ${emojiFor(target)} ${target.name}` : '';
+  const target = latest.explicitTarget ? (BODY_MAP[latest.explicitTarget] || PROBE_MAP[latest.explicitTarget]) : null;
+  els.targetLine.textContent = target
+    ? `Target: ${emojiFor(target)} ${target.name}`
+    : (latest.sunAU != null
+      ? `${latest.sunAU >= 0.01 ? `${latest.sunAU.toPrecision(2)} AU` : `${Math.round(latest.sunAU * 1.496e8).toLocaleString('en-US')} km`} from Sun`
+      : '');
   if (latest.nearestDist != null) {
     const nd = latest.nearestDist;
     els.targetLine.textContent += nd / 80 >= 0.01 ? ` · ${(nd / 80).toPrecision(2)} AU` : ` · ${Math.round(nd * 1.87e6).toLocaleString('en-US')} km`;
@@ -804,4 +865,52 @@ export function showRingRunResult(result) {
 export function hideRingRunResult() {
   if (!els) return;
   els.ringCard.classList.remove('show');
+}
+
+// ---------------------------------------------------------------------------
+// Contextual hints: one brief line, bottom-center, auto-fading. Dismissed by
+// any keydown (onKeyDown) or pointerdown — engagement ends the hint.
+let hintEl = null, hintTimer = 0;
+function hideHint() {
+  clearTimeout(hintTimer);
+  hintEl?.classList.remove('show');
+}
+export function showHint(text, ms = 6000) {
+  if (!hintEl) {
+    hintEl = el('div', 'hud-hint');
+    document.body.appendChild(hintEl);
+    document.addEventListener('pointerdown', hideHint, { passive: true });
+  }
+  hintEl.textContent = text;
+  hintEl.classList.add('show');
+  clearTimeout(hintTimer);
+  hintTimer = setTimeout(hideHint, ms);
+}
+
+// Crosshair hover label: names the body under the reticle so click-to-pick is
+// visible before the first click. No-op when the id is unchanged.
+let pickLabelEl = null, pickLabelId = null;
+export function setPickLabel(bodyId) {
+  if (!pickLabelEl) return;
+  if (bodyId === pickLabelId) return;
+  pickLabelId = bodyId;
+  const b = bodyId ? (BODY_MAP[bodyId] || PROBE_MAP[bodyId]) : null;
+  if (!b) { pickLabelEl.classList.remove('show'); return; }
+  pickLabelEl.textContent = `${emojiFor(b)} ${b.name} · click for info`;
+  pickLabelEl.classList.add('show');
+}
+
+// Live distance column in the destination list (refreshed on open + while open).
+export function updateNavDistances(camPos, posFn) {
+  if (!els) return;
+  for (const [id, li] of els.navItems) {
+    const span = li.querySelector('.nav-dist');
+    if (!span) continue;
+    const p = posFn(id);
+    if (!p) { span.textContent = ''; continue; }
+    const d = p.distanceTo(camPos);
+    span.textContent = d / 80 >= 0.01
+      ? `· ${(d / 80).toPrecision(2)} AU`
+      : `· ${Math.round(d * 1.87e6).toLocaleString('en-US')} km`;
+  }
 }

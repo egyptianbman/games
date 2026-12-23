@@ -31,6 +31,7 @@ function makeGlowTexture() {
 
 export function createShip(camera) {
   const rig = new THREE.Group();
+  const shipAttitude = new THREE.Quaternion(); // world attitude held while free-looking
   // subtle fill light so the hull reads even when backlit (only the nearby ship is in range)
   const fill = new THREE.PointLight(0xcfd8e8, 2.2, 12, 2);
   fill.position.set(0, 0.9, 1.6);
@@ -662,7 +663,11 @@ export function createShip(camera) {
 
   function update(dt, opts = {}) {
     elapsed += dt;
-    const { speed = 0, thrusting = false, landed = false } = opts;
+    const { speed = 0, thrusting = false, landed = false, freeLook = false } = opts;
+    // free-look: camera pans, hull keeps its stored flight attitude (rig is camera-parented,
+    // so counter-rotate to pin world orientation); otherwise rig stays identity = follows view
+    if (freeLook) rig.quaternion.copy(camera.quaternion).invert().multiply(shipAttitude);
+    else { rig.quaternion.identity(); shipAttitude.copy(camera.quaternion); }
 
     const f = shipScale(SCALE_STATE.s) / 2.6; // hull world factor, true-scale speck at s=0
     if (Number.isNaN(fSm)) fSm = f;
@@ -698,7 +703,7 @@ export function createShip(camera) {
     // bank into horizontal turns: signed yaw rate from camera orientation delta.
     // Yaw+ = turning left; banking into the turn means roll left = +rotation.z,
     // so the target is +yawRate (was inverted before). Cockpit: zero roll always.
-    if (!landed && mode !== 'cockpit' && dt > 0) {
+    if (!landed && mode !== 'cockpit' && !freeLook && dt > 0) {
       _euler.setFromQuaternion(camera.quaternion, 'YXZ');
       if (prevYaw !== null) {
         let dYaw = _euler.y - prevYaw;

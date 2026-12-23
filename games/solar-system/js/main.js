@@ -13,13 +13,14 @@ import { SIM, bodyPosition } from './orbits.js';
 import { createAllBodies, applyBodyScale, applyBodyVisualScale, applyOrbitLine } from './celestial.js';
 import { SCALE_STATE, AU, bodyRadiusAt, moonOrbitAt, exagRatio, collisionMarginAt, visFloorUnits } from './data/scale.js';
 import { createStarfield, setupLighting } from './environment.js';
-import { createControls } from './controls.js';
+import { createControls, boostMultiplier, boostLevel } from './controls.js';
 import { createAutopilot } from './autopilot.js';
 import { createLanding } from './landing.js';
 import { createRingRunner } from './rings.js';
-import { initHUD, updateHUD, showInfoCard, hideInfoCard, showRingRunResult, hideRingRunResult } from './hud.js';
+import { initHUD, updateHUD, showInfoCard, hideInfoCard, showRingRunResult, hideRingRunResult, showHint, setPickLabel, updateNavDistances } from './hud.js';
 import { createShip } from './ship.js';
 import { buildProbes, updateProbes, probePosition, PROBE_MAP } from './probes.js';
+import { onLoadProgress, texturesSettled } from './textures.js';
 
 
 
@@ -52,6 +53,7 @@ const getPositionFn = (ref) => {
   return g ? g.position : null;
 };
 const bodiesList = BODIES.map((body) => ({ body, group: groups.get(body.id) }));
+const pickProxies = bodiesList.map(({ group }) => group.userData.pickProxy).filter(Boolean);
 
 // ---------- scale exaggeration ----------
 // s ∈ [0,1]: 0 = TRUE SCALE, 1 = MAX_EXAG up-scale (geometric, js/data/scale.js).
@@ -77,6 +79,8 @@ const probes = buildProbes();
 scene.add(probes);
 const getProbePos = (ref) => probePosition(
   typeof ref === 'string' ? PROBE_MAP[ref] : ref, SIM.time, groups.get('earth').position);
+// destination-list distances resolve bodies AND probes
+const navPosFn = (ref) => getPositionFn(ref) ?? getProbePos(ref);
 
 // ---------- flight systems ----------
 const controls = createControls(camera, renderer.domElement);
@@ -141,6 +145,10 @@ initHUD(document.getElementById('hud'), {
       if (b) { autopilot.goTo(b); return; }
     }
     assistMode = assistMode === 'AUTOPILOT' ? 'RINGRUN' : 'AUTOPILOT';
+    if (assistMode === 'RINGRUN' && !hintsShown.rings) {
+      hintsShown.rings = true;
+      showHint('Fly through the rings for style points');
+    }
     abortRingRun();
     hideRingRunResult();
     if (assistMode === 'AUTOPILOT' && autopilot.targetId && !autopilot.active) {
@@ -155,6 +163,7 @@ initHUD(document.getElementById('hud'), {
   onThrust(on) { controls.virtual.thrust = on ? 1 : 0; },
   onBrake(on) { controls.virtual.brake = !!on; },
   onLandOrTakeOff() { landOrTakeOff(); },
+  onNavOpen() { updateNavDistances(_camWorld, navPosFn); },
   onExaggeration: applyExaggeration,
 });
 
@@ -325,6 +334,19 @@ function frame() {
     applyBodyVisualScale(body, Math.max(body.displayRadius, visFloorUnits(d)));
     if (marker) marker.visible = d > body.displayRadius * 30 && landing.state !== 'landed';
   }
+  // Crosshair hover label: name whatever body sits under the reticle (desktop,
+  // pointer-locked, in flight) so click-to-pick is visible before the first click.
+  if (document.pointerLockElement && landing.state === 'flight') {
+    _pickRay.setFromCamera(_pickNdc.set(0, 0), camera);
+    const hit = _pickRay.intersectObjects(pickProxies, false)[0];
+    let hoverId = null;
+    if (hit) {
+      let o = hit.object;
+      while (o && !o.userData.body) o = o.parent;
+      hoverId = o?.userData.body?.id ?? null;
+    }
+    setPickLabel(hoverId);
+  } else setPickLabel(null);
   // adaptive near plane: follows the nearest body AND the hull — at true scale the hull
   // sits milli-units from the camera (a body-distance-only near would clip it away), and
   // a fixed 0.05 would clip bodies the autopilot parks hundredths of a unit from
@@ -341,6 +363,7 @@ function frame() {
   camera.getWorldDirection(_fwdV);
   ship.update(dt, {
     speed: controls.velocity.length(),
+    freeLook: controls.freeLook,
     thrusting: thrustKeys.has('KeyW') || thrustKeys.has('KeyS') || controls.speedMul > 1
       || controls.virtual.thrust !== 0,
     landed: landing.state === 'landed',
@@ -371,9 +394,34 @@ function frame() {
   const spd = controls.velocity.length();
   const eta = autopilot.active && spd > 1e-6 ? tgtD / spd : null;
 
+  // Contextual hints (each shows once; any input dismisses — see hud.js)
+  if (landing.state === 'flight' && userActed && !autopilot.active && spd < 0.5) driftT += dt; else driftT = 0;
+  if (userActed && !hintsShown.tab && driftT > 4) { hintsShown.tab = true; showHint('Tab to pick a destination'); }
+  if (!hintsShown.ap && autopilot.active && document.pointerLockElement) {
+    hintsShown.ap = true;
+    showHint('Esc frees the mouse · autopilot keeps flying · hold right-click to look around');
+  }
+  const nearBody = nearestId ? BODY_MAP[nearestId] : null;
+  if (!hintsShown.land && landing.state === 'flight' && nearBody?.landing === 'surface'
+    && bestD < Math.max(1, 20 * nearBody.displayRadius)) {
+    hintsShown.land = true;
+    showHint('L to land');
+  }
+  engageT = autopilot.active ? engageT + dt : 0;   // wall-clock: hints must not lag on slow frames (sdt is physics-clamped)
+  if (!hintsShown.shift && autopilot.active && engageT > 4 && eta != null && eta > 45 && boostLevel() === 0) {
+    hintsShown.shift = true;
+    showHint('1 Shift = boost · 2 Shifts = hyperdrive');
+  }
+  if (document.querySelector('.nav-list.open') && (navRefreshT -= dt) <= 0) {
+    navRefreshT = 1;
+    updateNavDistances(_camWorld, navPosFn);
+  }
   updateHUD({
     speed: controls.velocity.length(),
+    boost: boostMultiplier(),
     targetId: tgtId,
+    explicitTarget: autopilot.targetId ?? ringTargetId,
+    sunAU,
     nearestDist: tgtD, eta,
     mode,
     timeScale: SIM.timeScale,
@@ -386,10 +434,55 @@ function frame() {
 
   if (firstFrame) {
     firstFrame = false;
-    document.getElementById('splash')?.remove();
+    sceneReady = true;
+    maybeDismissSplash();
   }
+}
+
+// ---------- intro card: real texture progress → auto-dismiss ----------
+let splashReady = false;
+let sceneReady = false;
+function maybeDismissSplash() {
+  if (!splashReady || !sceneReady) return;
+  const s = document.getElementById('splash');
+  if (!s || s.dataset.gone) return;
+  s.dataset.gone = '1';
+  s.classList.add('hidden');
+  setTimeout(() => s.remove(), 700);   // outlive the 0.6s fade
+  scheduleHints();
+}
+const prettyTex = (url) => {
+  const word = url.split('/').pop().replace(/\.[^.]+$/, '').split('_')[0];
+  return word[0].toUpperCase() + word.slice(1);
+};
+onLoadProgress((url, loaded, total) => {
+  const bar = document.querySelector('.splash-bar');
+  const st = document.querySelector('.splash-status');
+  if (bar) bar.style.width = `${Math.round((100 * loaded) / total)}%`;
+  if (st) st.textContent = `Loading ${prettyTex(url)}…`;
+});
+texturesSettled.then(() => { splashReady = true; maybeDismissSplash(); });
+// Safety net: textures.js resolves hung loads at 8s; never let the card outlive that.
+setTimeout(() => { splashReady = true; maybeDismissSplash(); }, 10000);
+
+// ---------- contextual hints: one-time each, bottom-center ----------
+const hintsShown = { move: false, tab: false, shift: false, land: false, rings: false, ap: false };
+let userActed = false;
+let driftT = 0;
+let engageT = 0;
+let navRefreshT = 0;
+addEventListener('keydown', () => { userActed = true; });
+addEventListener('pointerdown', () => { userActed = true; });
+function scheduleHints() {
+  // nothing touched 8s after the card is gone → movement hint
+  setTimeout(() => {
+    if (!userActed && !hintsShown.move) {
+      hintsShown.move = true;
+      showHint('W A S D to fly — click for mouse look');
+    }
+  }, 8000);
 }
 frame();
 
 // debug hook: scene introspection — smoke/E2E verification drives this
-window.__sv = { THREE, scene, camera, groups, BODIES, BODY_MAP, landing, composer, autopilot, controls };
+window.__sv = { THREE, scene, camera, groups, BODIES, BODY_MAP, landing, composer, autopilot, controls, ship };
