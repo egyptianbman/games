@@ -13,16 +13,23 @@
 // abort() (Esc, landing, new destination, mode toggle) tears down cleanly
 // with no card.
 //
+// Sizing: courses are paced to the ship's terminal speed at the current slider
+// position (a ring every ~RING_GAP_SECONDS), so the rhythm reads the same at true
+// scale and at max exaggeration; radius, tube, bursts, and obstacle deflection
+// all scale with the gap.
 // Visuals: dim additive teal rings, the NEXT ring bright + pulsing with an
 // additive halo sprite, passed rings fade to a desaturated whisper, subtle
 // cyan→violet hue drift along the tunnel, gold finish ring, per-pass burst
-// (expanding halo flash + ~30 additive particles). Shared torus geometry;
-// per-ring basic material (N ≤ 48 → draw calls stay trivial). No post FX.
+// (expanding halo flash + ~30 additive particles). Per-run torus geometry;
+// per-ring neon-tube shader (fresnel rim + flowing energy; one shared uTime write/frame). No post FX.
 
 import * as THREE from 'three';
+import { terminalSpeed } from './controls.js';
 
-const RING_RADIUS = 14;          // gameplay radius (u)
-const RING_TUBE = 0.65;          // visual torus minor radius (u)
+const RING_GAP_SECONDS = 1.1;    // target seconds between rings at terminal speed
+const RING_RATIO = 0.155;        // ring radius / gap
+const RING_TUBE_RATIO = 0.046;   // torus minor radius / ring radius
+const MAX_RINGS = 96;            // ring cap — halos render only on the next ring, so ~1 draw call per ring
 const SPAWN_STAGGER = 0.045;     // s between ring spawn pops
 const SPAWN_DUR = 0.3;           // s per ring scale-in
 const FADE_DUR = 0.5;            // s state fade (dim/passed/next)
@@ -51,7 +58,33 @@ function glowTexture() {
   return _glowTex;
 }
 
-const _torusGeo = new THREE.TorusGeometry(RING_RADIUS, RING_TUBE, 12, 64);
+// Neon-tube shader: fresnel rim + energy flowing around the ring. Per-ring
+// uColor/uIntensity carry the state fades; RING_UTIME is shared (one write/frame).
+const RING_UTIME = { value: 0 };
+const RING_VERT = `
+varying vec2 vUv;
+varying vec3 vN;
+varying vec3 vV;
+void main() {
+  vUv = uv;
+  vec4 wp = modelMatrix * vec4(position, 1.0);
+  vN = (modelMatrix * vec4(normal, 0.0)).xyz;
+  vV = cameraPosition - wp.xyz;
+  gl_Position = projectionMatrix * viewMatrix * wp;
+}`;
+const RING_FRAG = `
+uniform vec3 uColor;
+uniform float uIntensity;
+uniform float uTime;
+varying vec2 vUv;
+varying vec3 vN;
+varying vec3 vV;
+void main() {
+  float fres = pow(1.0 - abs(dot(normalize(vN), normalize(vV))), 1.5);
+  float flow = 0.72 + 0.28 * sin(vUv.x * 64.0 - uTime * 7.0);
+  float a = uIntensity * (0.35 + 0.95 * fres) * flow;
+  gl_FragColor = vec4(uColor, a);
+}`;
 
 const rankFor = (acc) =>
   acc < 0.4 ? 'Space Tourist' : acc < 0.7 ? 'Pilot' : acc < 0.9 ? 'Ace' : 'Cosmic Legend';
@@ -63,6 +96,7 @@ export function createRingRunner(camera, scene, opts = {}) {
   scene.add(group);
 
   let active = false;
+  let R = 14, gap = 90, torusGeo = null; // per-run course sizing (set in start)
   let clockT = 0;                  // seconds since spawn (drives pops/pulse)
   let rings = [];                  // { pos, normal(dir), mesh, halo, mat, hue, state, fade, t }
   let index = 0;                   // next ring to judge
@@ -82,18 +116,19 @@ export function createRingRunner(camera, scene, opts = {}) {
     // hue drift cyan(0.5) → violet(0.8) along the tunnel; gold finish ring
     const hue = isLast ? 0.12 : 0.5 + 0.3 * t;
     const color = new THREE.Color().setHSL(hue, 1.0, isLast ? 0.6 : 0.55);
-    const mat = new THREE.MeshBasicMaterial({
-      color, transparent: true, opacity: 0,
-      blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
+    const mat = new THREE.ShaderMaterial({
+      uniforms: { uColor: { value: color.clone() }, uIntensity: { value: 0 }, uTime: RING_UTIME },
+      vertexShader: RING_VERT, fragmentShader: RING_FRAG,
+      transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
     });
-    const mesh = new THREE.Mesh(_torusGeo, mat);
+    const mesh = new THREE.Mesh(torusGeo, mat);
     mesh.position.copy(pos);
     mesh.lookAt(pos.x + dir.x, pos.y + dir.y, pos.z + dir.z); // torus axis (+Z) along the path
     const halo = new THREE.Sprite(new THREE.SpriteMaterial({
       map: glowTexture(), color, transparent: true, opacity: 0,
       blending: THREE.AdditiveBlending, depthWrite: false,
     }));
-    halo.scale.setScalar(RING_RADIUS * 4.5);
+    halo.scale.setScalar(R * 3.2);
     halo.position.copy(pos);
     halo.visible = false;
     group.add(mesh, halo);
@@ -109,11 +144,12 @@ export function createRingRunner(camera, scene, opts = {}) {
       r.halo.material.dispose();
     }
     group.clear();
-    for (const b of bursts) { b.points.geometry.dispose(); b.points.material.dispose(); }
+    for (const b of bursts) { scene.remove(b.points); b.points.geometry.dispose(); b.points.material.dispose(); }
     bursts.length = 0;
-    for (const f of flashes) f.sprite.material.dispose();
+    for (const f of flashes) { scene.remove(f.sprite); f.sprite.material.dispose(); }
     flashes.length = 0;
     rings = [];
+    if (torusGeo) { torusGeo.dispose(); torusGeo = null; }
   }
 
   // Course path: a straight baseline with (a) a gentle deterministic wander
@@ -132,22 +168,25 @@ export function createRingRunner(camera, scene, opts = {}) {
     u.cross(axis).normalize();               // side
     const w = _w.copy(axis).cross(u);        // up-ish
     const ph = (from.x * 0.013 + from.y * 0.021 + from.z * 0.017) % (Math.PI * 2);
-    const amp = Math.min(dist * 0.02, 16);
+    const amp = Math.min(dist * 0.02, 2 * gap);
     for (let i = 1; i < M; i++) {
       const s = i / M;
-      pts[i].addScaledVector(u, amp * Math.sin(s * Math.PI * 2.3 + ph));
-      pts[i].addScaledVector(w, amp * 0.6 * Math.sin(s * Math.PI * 3.7 + ph * 1.7));
+      // INTENTIONAL: taper wander to zero at the pinned endpoints — a raw sine
+      // offset lands on sample 1/M and kinks the path up to `amp` off the start.
+      const env = Math.sin(s * Math.PI);
+      pts[i].addScaledVector(u, amp * env * Math.sin(s * Math.PI * 2.3 + ph));
+      pts[i].addScaledVector(w, amp * 0.6 * env * Math.sin(s * Math.PI * 3.7 + ph * 1.7));
     }
     // gravity-like deflection away from nearby bodies (smooth quadratic falloff)
     const v = new THREE.Vector3();
     for (const ob of obstacles) {
-      const infl = Math.max(ob.radius * 8, 60);
+      const infl = Math.max(ob.radius * 8, 2 * gap);
       for (let i = 1; i < M; i++) {
         v.subVectors(pts[i], ob.position);
         const d = v.length();
         if (d < infl && d > 1e-6) {
           const f = 1 - d / infl;
-          pts[i].addScaledVector(v.divideScalar(d), ob.radius * 4 * f * f);
+          pts[i].addScaledVector(v.divideScalar(d), Math.min(ob.radius * 4, gap) * f * f);
         }
       }
     }
@@ -162,7 +201,7 @@ export function createRingRunner(camera, scene, opts = {}) {
     }
     // hard clearance: push any sample out of a body's skin
     for (const ob of obstacles) {
-      const minD = ob.radius + 8;
+      const minD = ob.radius + R;
       for (let i = 0; i <= M; i++) {
         v.subVectors(pts[i], ob.position);
         const d = v.length();
@@ -183,7 +222,13 @@ export function createRingRunner(camera, scene, opts = {}) {
     const from = fromPos.clone ? fromPos.clone() : new THREE.Vector3().copy(fromPos);
     const to = toPos.clone ? toPos.clone() : new THREE.Vector3().copy(toPos);
     const dist = from.distanceTo(to);
-    total = THREE.MathUtils.clamp(Math.round(dist / 90), 8, 48);
+    // Pace the course to terminal flight speed at the current slider position so
+    // time-between-rings (~RING_GAP_SECONDS) is the same at any scale. Radius and
+    // torus keep the gap proportion; total fits the journey into [4, MAX_RINGS].
+    total = THREE.MathUtils.clamp(Math.round(dist / (terminalSpeed() * RING_GAP_SECONDS)), 4, MAX_RINGS);
+    gap = dist / total;
+    R = gap * RING_RATIO;
+    torusGeo = new THREE.TorusGeometry(R, R * RING_TUBE_RATIO, 16, 80);
 
     // sample the curved path, then place rings evenly along its arc length,
     // each facing along the local tangent
@@ -227,15 +272,15 @@ export function createRingRunner(camera, scene, opts = {}) {
       positions[i * 3] = ring.pos.x; positions[i * 3 + 1] = ring.pos.y; positions[i * 3 + 2] = ring.pos.z;
       // radiate within the ring plane, slight forward bias
       const a = Math.random() * Math.PI * 2;
-      const s = 6 + Math.random() * 14;
+      const s = R * (0.43 + Math.random());
       _v.copy(u).multiplyScalar(Math.cos(a) * s)
         .addScaledVector(w, Math.sin(a) * s)
-        .addScaledVector(d, 2 + Math.random() * 6);
+        .addScaledVector(d, R * (0.14 + Math.random() * 0.43));
       vels[i * 3] = _v.x; vels[i * 3 + 1] = _v.y; vels[i * 3 + 2] = _v.z;
     }
     geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
     const mat = new THREE.PointsMaterial({
-      size: 1.6, map: glowTexture(), color, transparent: true, opacity: 1,
+      size: R * 0.115, map: glowTexture(), color, transparent: true, opacity: 1,
       blending: THREE.AdditiveBlending, depthWrite: false, sizeAttenuation: true,
     });
     const points = new THREE.Points(geo, mat);
@@ -249,7 +294,7 @@ export function createRingRunner(camera, scene, opts = {}) {
       blending: THREE.AdditiveBlending, depthWrite: false,
     }));
     sprite.position.copy(pos);
-    sprite.scale.setScalar(RING_RADIUS);
+    sprite.scale.setScalar(R);
     scene.add(sprite);
     flashes.push({ sprite, t: 0 });
   }
@@ -262,8 +307,8 @@ export function createRingRunner(camera, scene, opts = {}) {
       const k = uPrev / (uPrev - uNow); // fraction along prev→now where u = 0
       _cross.lerpVectors(camPrev, camNow, k);
       const offset = _v2.subVectors(_cross, ring.pos).length();
-      if (offset <= RING_RADIUS) {
-        const acc = 1 - offset / RING_RADIUS;
+      if (offset <= R) {
+        const acc = 1 - offset / R;
         score += Math.round(100 * acc * acc) + 10 * streak;
         streak += 1;
         hits += 1; accSum += acc;
@@ -306,6 +351,7 @@ export function createRingRunner(camera, scene, opts = {}) {
   function update(dt, camWorldPos) {
     if (!active) return;
     clockT += dt;
+    RING_UTIME.value = clockT;
     if (flashT > 0) { flashT -= dt; if (flashT <= 0) flash = null; }
 
     const camNow = camWorldPos;
@@ -329,17 +375,17 @@ export function createRingRunner(camera, scene, opts = {}) {
         const pulse = 0.75 + 0.25 * Math.sin(clockT * 5);
         targetOpacity = 0.95 * pulse;
         r.halo.visible = true;
-        r.halo.material.opacity = 0.4 * pulse * pop;
-        r.halo.scale.setScalar(RING_RADIUS * 4.5 * (1 + 0.08 * Math.sin(clockT * 5)));
+        r.halo.material.opacity = 0.55 * pulse * pop;
+        r.halo.scale.setScalar(R * 3.2 * (1 + 0.08 * Math.sin(clockT * 5)));
         targetScale *= 1 + 0.04 * Math.sin(clockT * 5);
       } else {
         r.halo.visible = false;
         targetOpacity = passed ? 0.08 : 0.25;
-        if (passed) r.mat.color.lerp(gray, Math.min(dt / FADE_DUR, 1)); // desaturate
+        if (passed) r.mat.uniforms.uColor.value.lerp(gray, Math.min(dt / FADE_DUR, 1)); // desaturate
       }
       if (r.state === 'hit' || r.state === 'missed') targetOpacity = 0.05;
-      r.mat.opacity += (targetOpacity - r.mat.opacity) * Math.min(dt / (FADE_DUR * 0.4), 1);
-      r.mat.opacity *= pop > 0 ? 1 : 0;
+      r.mat.uniforms.uIntensity.value += (targetOpacity - r.mat.uniforms.uIntensity.value) * Math.min(dt / (FADE_DUR * 0.4), 1);
+      r.mat.uniforms.uIntensity.value *= pop > 0 ? 1 : 0;
       r.mesh.scale.setScalar(targetScale * (0.6 + 0.4 * pop));
     }
 
@@ -366,7 +412,7 @@ export function createRingRunner(camera, scene, opts = {}) {
     for (let i = flashes.length - 1; i >= 0; i--) {
       const f = flashes[i];
       f.t += dt;
-      f.sprite.scale.setScalar(RING_RADIUS * (1 + 3 * f.t / 0.4));
+      f.sprite.scale.setScalar(R * (1 + 3 * f.t / 0.4));
       f.sprite.material.opacity = Math.max(0.9 * (1 - f.t / 0.4), 0);
       if (f.t >= 0.4) {
         scene.remove(f.sprite);

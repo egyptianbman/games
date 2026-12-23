@@ -70,7 +70,7 @@ const HELP_KEYS = [
   ['Space', 'Dead-stop'],
   ['Tab', 'Destination list'],
   ['Click', 'Pick body under crosshair'],
-  ['Right-click', 'Close info card'],
+  ['Right-click', 'Close info / result card'],
   ['Hold RMB', 'Free-look on autopilot'],
   ['F', 'Info card for target'],
   ['V', 'View mode'],
@@ -314,6 +314,7 @@ body.touch .hud-help-chip { display: none; }  /* touch has the ❓ button */
 .ring-card .rr-stats .lbl { color: var(--text-dim, #9aa7c7); }
 .ring-card .rr-stats .v { text-align: right; color: var(--text-bright, #eef2ff); font-weight: 600; }
 .ring-card .rr-bonus { color: var(--accent-warm, #ffd27f); font-size: 14px; margin-bottom: 12px; }
+.ring-card .rr-hint { color: var(--text-dim, #9aa7c7); font-size: 12px; margin-top: 10px; }
 .ring-card .dismiss-btn {
   padding: 8px 18px;
   font: inherit; font-size: 15px;
@@ -456,6 +457,7 @@ function renderRingResult(card, r) {
   const dismiss = el('button', 'dismiss-btn', 'Dismiss');
   dismiss.addEventListener('click', () => hideRingRunResult());
   card.appendChild(dismiss);
+  card.appendChild(el('div', 'rr-hint', 'Right-click to dismiss'));
 }
 
 function buildNavList(root) {
@@ -772,19 +774,25 @@ export function initHUD(root, h) {
     buildTouchControls(root);
   }
 
-  // Right-click closes the info card (left-click stays reserved for cycling
-  // facts / reticle picking); suppress the browser menu while pointer-locked.
+  // Right-click closes the info and ring-result cards (left-click stays reserved
+  // for cycling facts / reticle picking); suppress the browser menu while locked.
   document.addEventListener('contextmenu', (e) => {
     if (document.pointerLockElement) e.preventDefault();
     if (els.card.classList.contains('show')) {
       e.preventDefault();
       hideInfoCard();
     }
+    if (els.ringCard.classList.contains('show')) {
+      e.preventDefault();
+      hideRingRunResult();
+    }
   });
   // Pointer-locked WebKit fires `click` (not contextmenu) for right-button —
   // close on press so the card can't get stuck open behind a facts refresh.
   document.addEventListener('mousedown', (e) => {
-    if (e.button === 2 && els.card.classList.contains('show')) hideInfoCard();
+    if (e.button !== 2) return;
+    if (els.card.classList.contains('show')) hideInfoCard();
+    if (els.ringCard.classList.contains('show')) hideRingRunResult();
   });
   return els;
 }

@@ -71,6 +71,11 @@ export function boostMultiplier() {
     : _shifts.size === 1 ? 1 + 9 * (1 - s) : 1;
 }
 
+// Terminal flight speed (thrust / damping) at the current slider position.
+// rings.js paces its course to this so time-between-rings is slider-independent.
+export function terminalSpeed() {
+  return THRUST * Math.pow(400, SCALE_STATE.s - 1) / (1 + 3 * SCALE_STATE.s) / DAMPING;
+}
 
 export function createControls(camera, dom) {
   const keys = Object.create(null);
@@ -267,7 +272,7 @@ export function createControls(camera, dom) {
       // single axis, so no normalize (keeps fractional values honest)
       else if (virtual.thrust !== 0) _acc.addScaledVector(_fwd, virtual.thrust);
 
-      velocity.addScaledVector(_acc, THRUST * Math.pow(400, SCALE_STATE.s - 1) / (1 + 3 * SCALE_STATE.s) * boost * crawl * dt);
+      velocity.addScaledVector(_acc, terminalSpeed() * boost * crawl * dt);
 
       // exponential damping (forgiving: thrust accelerates, release coasts to a stop)
       const damp = braking ? BRAKE_DAMPING : DAMPING;
