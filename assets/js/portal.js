@@ -27,7 +27,7 @@
   var activeFilter = 'all';
 
   // Playful emoji used by the gradient cover fallback, per slug.
-  var EMOJI = { 'tunnel': '\u{1F6F8}', 'solar-system': '\u{1FA90}', 'purrfect-stack': '\u{1F431}' };
+  var EMOJI = { 'tunnel': '\u{1F6F8}', 'solar-system': '\u{1FA90}', 'purrfect-stack': '\u{1F431}', 'amiras-market-run': '\u{1F9FA}' };
   var DEFAULT_EMOJI = '\u{1F3AE}';
 
   var reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');

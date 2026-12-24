@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<title>Amira's Market Run</title>
+<meta name="description" content="Pack a box of goodies, load the cherry-red truck and drive through town to a new neighborhood shop each run. A cozy 3D delivery game made for Amira.">
+<meta name="theme-color" content="#57a8e8">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23fff4dc'/%3E%3Ctext x='32' y='46' font-size='38' text-anchor='middle'%3E%F0%9F%A7%BA%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="./styles/main.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "./vendor/three/three.module.js"
+  }
+}
+</script>
+</head>
+<body data-phase="menu">
+<div id="app">
+  <canvas id="scene" aria-label="Amira's Market Run 3D world"></canvas>
+  <div id="vignette" aria-hidden="true"></div>
+  <div id="hurt-flash" aria-hidden="true"></div>
+  <div id="fade" aria-hidden="true"></div>
+
+  <!-- ====================== IN-PLAY HUD ====================== -->
+  <div id="hud" class="hud" hidden>
+    <!-- Order ticket -->
+    <section id="ticket" class="ticket" aria-label="Current order">
+      <div class="ticket-head">
+        <span class="ticket-label">Order <span id="order-num">#1</span></span>
+        <span class="ticket-streak" title="Delivery streak">🔥 <span id="streak-num">0</span></span>
+      </div>
+      <div id="ticket-items" class="ticket-items"></div>
+    </section>
+
+    <!-- 3-step progress -->
+    <nav id="steps" class="steps" aria-label="Delivery progress">
+      <div class="step" data-step="pack"><span class="step-dot"><span>1</span></span><span class="step-name">Pack</span></div>
+      <span class="step-arrow" aria-hidden="true">›</span>
+      <div class="step" data-step="load"><span class="step-dot"><span>2</span></span><span class="step-name">Load</span></div>
+      <span class="step-arrow" aria-hidden="true">›</span>
+      <div class="step" data-step="drive"><span class="step-dot"><span>3</span></span><span class="step-name">Deliver</span></div>
+    </nav>
+
+    <!-- Utility buttons -->
+    <div class="hud-utils">
+      <button id="btn-reset" class="icon-btn" type="button" aria-label="Reset truck" title="Reset truck (R)" hidden>↺</button>
+      <button id="btn-mute" class="icon-btn" type="button" aria-label="Mute sound" title="Mute sound (M)"><span id="mute-icon" aria-hidden="true">🔊</span></button>
+      <button id="btn-pause" class="icon-btn" type="button" aria-label="Pause game" title="Pause (Esc)"><span aria-hidden="true">⏸</span></button>
+    </div>
+
+    <!-- Driving dashboard -->
+    <section id="drive-hud" class="drive-hud" aria-label="Driving status" hidden>
+      <div id="hearts" class="hearts" aria-label="Hearts remaining"></div>
+      <div class="dest-card">
+        <span id="dest-icon" class="dest-icon" aria-hidden="true">🏪</span>
+        <div class="dest-copy">
+          <span id="dest-label" class="dest-label">Amira's Market</span>
+          <span class="dest-sub"><span id="dest-dist">0</span> m to go</span>
+        </div>
+      </div>
+    </section>
+    <div id="speedo" class="speedo" hidden><span id="speed-value">0</span><span class="speedo-unit">km/h</span></div>
+
+    <!-- Toast -->
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+    <!-- Contextual hint -->
+    <div id="hint" class="hint" hidden><span id="hint-icon" class="hint-icon" aria-hidden="true">👋</span><span id="hint-text">Look around the depot</span></div>
+
+    <!-- Big contextual action button -->
+    <button id="action-btn" class="action-btn" type="button" hidden>
+      <span id="action-icon" class="action-icon" aria-hidden="true">✋</span>
+      <span id="action-label" class="action-label">Pick up</span>
+      <span id="action-key" class="action-key" aria-hidden="true">E</span>
+    </button>
+
+    <!-- Desktop driving key reference -->
+    <div id="drive-keys" class="drive-keys" aria-hidden="true">
+      <span><kbd>W</kbd><kbd>↑</kbd> Gas</span>
+      <span><kbd>S</kbd><kbd>↓</kbd> Brake / reverse</span>
+      <span><kbd>A</kbd><kbd>D</kbd><kbd>←</kbd><kbd>→</kbd> Steer</span>
+      <span><kbd>Space</kbd> Handbrake</span>
+      <span><kbd>R</kbd> Reset truck</span>
+    </div>
+  </div>
+
+  <!-- ====================== TOUCH CONTROLS ====================== -->
+  <div id="touch-pack" class="touch-pack" hidden>
+    <div id="joystick" class="joystick" aria-label="Movement joystick">
+      <div class="joystick-ring" aria-hidden="true"></div>
+      <div id="joystick-knob" class="joystick-knob" aria-hidden="true">🐾</div>
+    </div>
+  </div>
+
+  <div id="touch-drive" class="touch-drive" hidden>
+    <div class="steer-pad">
+      <button id="t-left" class="touch-btn steer-btn" type="button" aria-label="Steer left">◀</button>
+      <button id="t-right" class="touch-btn steer-btn" type="button" aria-label="Steer right">▶</button>
+    </div>
+    <div class="pedal-pad">
+      <button id="t-brake" class="touch-btn brake-btn" type="button" aria-label="Brake or reverse">Brake</button>
+      <button id="t-gas" class="touch-btn gas-btn" type="button" aria-label="Accelerate">Gas</button>
+    </div>
+  </div>
+
+  <!-- ====================== OVERLAY SCREENS ====================== -->
+  <div id="overlay" class="overlay" data-screen="menu">
+    <!-- MENU -->
+    <section class="panel panel--menu" data-panel="menu">
+      <div class="brand-row">
+        <span class="brand-badge" aria-hidden="true">🧺</span>
+        <span class="eyebrow">A tiny delivery adventure</span>
+      </div>
+      <h1 class="title">Amira's <span class="title-accent">Market Run</span></h1>
+      <p class="tagline">Pack a box of goodies, load the cherry-red truck and cruise through town — every run delivers to a different neighborhood shop!</p>
+
+      <ol class="how">
+        <li class="how-card">
+          <span class="how-emoji" aria-hidden="true">🍎</span>
+          <b>Pick &amp; pack</b>
+          <small>Grab 3 foods and drop them in the magic box. It seals itself!</small>
+        </li>
+        <li class="how-card">
+          <span class="how-emoji" aria-hidden="true">📦</span>
+          <b>Load the truck</b>
+          <small>Grab the sealed box from the table and carry it to the glowing truck bay.</small>
+        </li>
+        <li class="how-card">
+          <span class="how-emoji" aria-hidden="true">🚚</span>
+          <b>Drive &amp; deliver</b>
+          <small>Dodge traffic, keep your 3 hearts and reach the drop-off!</small>
+        </li>
+      </ol>
+
+      <div class="controls-grid">
+        <div class="ctrl-card">
+          <span class="ctrl-icon" aria-hidden="true">⌨️</span>
+          <div>
+            <b>Keyboard &amp; mouse</b>
+            <small><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> or arrows to move · <kbd>E</kbd> or click to act · <kbd>Space</kbd> handbrake · <kbd>R</kbd> reset truck</small>
+          </div>
+        </div>
+        <div class="ctrl-card">
+          <span class="ctrl-icon" aria-hidden="true">👆</span>
+          <div>
+            <b>Touch</b>
+            <small>Joystick to walk · yellow button to act · pedals and arrows to drive</small>
+          </div>
+        </div>
+      </div>
+
+      <button id="btn-play" class="btn btn--primary btn--play" type="button"><span aria-hidden="true">🚚</span> Start the delivery run</button>
+      <p class="best-line">Best delivery streak: <b id="menu-best">0</b> 🔥 <span class="made-for">· Made for Amira ♥</span></p>
+    </section>
+
+    <!-- PAUSED -->
+    <section class="panel panel--small" data-panel="paused" hidden>
+      <div class="panel-emoji" aria-hidden="true">⏸️</div>
+      <h2 class="title title--small">Paused</h2>
+      <p class="tagline">Take a breather. The truck will wait right here.</p>
+      <div class="btn-row">
+        <button id="btn-resume" class="btn btn--primary" type="button">Resume</button>
+        <button id="btn-restart" class="btn btn--ghost" type="button">Restart order</button>
+        <button id="btn-menu" class="btn btn--ghost" type="button">Main menu</button>
+      </div>
+    </section>
+
+    <!-- DELIVERED -->
+    <section class="panel panel--small" data-panel="delivered" hidden>
+      <div id="delivered-stars" class="stars" aria-hidden="true">
+        <span class="star">★</span><span class="star">★</span><span class="star">★</span>
+      </div>
+      <div class="panel-emoji" aria-hidden="true">🎉</div>
+      <h2 class="title title--small">Order delivered!</h2>
+      <p class="tagline" id="delivered-note">Amira's Market got its goodies. What a smooth run!</p>
+      <dl class="results">
+        <div><dt>Delivery streak</dt><dd>🔥 <span id="delivered-streak">1</span></dd></div>
+        <div><dt>Hearts left</dt><dd id="delivered-hearts" class="hearts-mini">❤❤❤</dd></div>
+        <div><dt>Best streak</dt><dd id="delivered-best">1</dd></div>
+      </dl>
+      <div class="btn-row">
+        <button id="btn-next" class="btn btn--primary" type="button">Next order →</button>
+        <button id="btn-delivered-menu" class="btn btn--ghost" type="button">Main menu</button>
+      </div>
+    </section>
+
+    <!-- FAILED -->
+    <section class="panel panel--small" data-panel="failed" hidden>
+      <div class="panel-emoji" aria-hidden="true">🛠️</div>
+      <h2 class="title title--small">Oh no! Truck trouble!</h2>
+      <p class="tagline">The truck needs a little rest. Don't worry — every great driver starts over!</p>
+      <dl class="results">
+        <div><dt>Order reached</dt><dd>#<span id="failed-order">1</span></dd></div>
+        <div><dt>Best streak</dt><dd id="failed-best">0</dd></div>
+      </dl>
+      <div class="btn-row">
+        <button id="btn-retry" class="btn btn--primary" type="button">Start over</button>
+        <button id="btn-failed-menu" class="btn btn--ghost" type="button">Main menu</button>
+      </div>
+    </section>
+  </div>
+
+</div>
+
+<!-- ES modules cannot load from file:// URLs; show a helpful message instead
+     of failing silently. -->
+<script>
+if (location.protocol === 'file:') {
+  document.addEventListener('DOMContentLoaded', function () {
+    var panel = document.querySelector('.panel[data-panel="menu"]');
+    if (!panel) return;
+    panel.textContent = '';
+    var h = document.createElement('h1');
+    h.className = 'title title--small';
+    h.textContent = 'Serve it over HTTP';
+    var p = document.createElement('p');
+    p.className = 'tagline';
+    p.textContent = 'This game uses ES modules and cannot run from a file:// URL. Start a local server (for example: python3 -m http.server) and open it through http://localhost:…';
+    panel.appendChild(h);
+    panel.appendChild(p);
+  });
+}
+</script>
+<script type="module" src="./src/main.js"></script>
+</body>
+</html>

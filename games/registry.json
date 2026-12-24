@@ -35,6 +35,15 @@
       "tags": ["music", "creative", "2d", "all-ages"],
       "cover": "assets/img/covers/soundblocks.jpg",
       "url": "games/soundblocks/index.html"
+    },
+    {
+      "slug": "amiras-market-run",
+      "title": "Amira's Market Run",
+      "creator": "Amira",
+      "description": "Pick three foods, toss them in a magic self-sealing box, carry it to the truck bay and drive through town to a different shop each run — Amira's Market, Maple Bakery or Sunny Café. Dodge traffic and roadworks, keep your three hearts, and grow your delivery streak!",
+      "tags": ["casual", "3d", "driving", "packing", "all-ages"],
+      "cover": "assets/img/covers/amiras-market-run.jpg",
+      "url": "games/amiras-market-run/index.html"
     }
   ]
 }

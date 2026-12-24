@@ -1,0 +1,9 @@
+{
+  "name": "amiras-market-run",
+  "private": true,
+  "type": "module",
+  "description": "Amira's Market Run — a cozy 3D pack-and-deliver game for Amira.",
+  "scripts": {
+    "test": "node --test tests/"
+  }
+}
